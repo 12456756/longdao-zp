@@ -28,12 +28,17 @@ function semanticRolePending(row: LiveInterviewSegment): boolean {
 export function speakerRoleReviewLabel(row: LiveInterviewSegment): string {
   if (!row.roleReview || row.speakerConfirmed) return ''
   const review = row.roleReview
+  if (review.executionStatus === 'pending') return '角色待识别'
+  if (review.executionStatus === 'running') return '角色识别中'
+  if (review.executionStatus === 'retry_wait') return '等待自动重试'
+  if (review.executionStatus === 'failed') return '角色识别失败'
   if (review.failure || review.reason === '语义模型未完成复核') return 'AI 识别未完成'
   if (review.status === 'mixed') return '混合发言，待复核'
   return semanticRolePending(row) || row.role === 'unknown' ? '上下文不足，角色待确认' : 'AI 已识别'
 }
 
 export function speakerRoleReviewReason(row: LiveInterviewSegment): string {
+  if (row.roleReview?.executionStatus && row.roleReview.executionStatus !== 'succeeded') return ''
   if (!row.roleReview || row.speakerConfirmed || !semanticRolePending(row) && row.role !== 'unknown') return ''
   return row.roleReview.reason === '语义模型未完成复核'
     ? '此前 AI 识别调用未完成，尚未得到角色判断。' : row.roleReview.reason

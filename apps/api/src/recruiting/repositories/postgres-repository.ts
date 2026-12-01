@@ -1209,7 +1209,7 @@ export class NormalizedRecruitingRepository {
     const where = this.interviewWhere(values, ['i.id = ANY($1::uuid[])'])
     const result = await this.pool.query(
       `SELECT i.id, conclusion.metadata->>'outcome' AS outcome,
-              live.status AS session_status, live.summary_status, live.summary_report, live.summary_stale
+              live.status AS session_status, live.summary_status, live.summary_report, live.summary_stale, live.summary_error_code
        FROM interviews i JOIN applications a ON a.id = i.application_id AND a.organization_id = i.organization_id
        LEFT JOIN LATERAL (
          SELECT e.metadata FROM workflow_events e
@@ -1217,13 +1217,13 @@ export class NormalizedRecruitingRepository {
          ORDER BY e.created_at DESC, e.id DESC LIMIT 1
        ) conclusion ON true
        LEFT JOIN LATERAL (
-         SELECT s.status, s.summary_status, s.summary_report, s.summary_stale FROM interview_live_sessions s
+         SELECT s.status, s.summary_status, s.summary_report, s.summary_stale, s.summary_error_code FROM interview_live_sessions s
          WHERE s.interview_id = i.id ORDER BY s.started_at DESC, s.id DESC LIMIT 1
        ) live ON true ` + where, values)
     return new Map(result.rows.map(row => [String(row.id), {
       outcome: interviewOutcome(row.outcome),
       aiScore: row.session_status === 'completed' && !row.summary_stale ? summaryScore(row.summary_status, row.summary_report) : null,
-      aiScoreStatus: row.summary_stale && !['pending','generating','failed'].includes(String(row.summary_status)) ? 'stale' : row.summary_status === 'ready' && summaryScore(row.summary_status, row.summary_report) === null ? 'insufficient' : typeof row.summary_status === 'string' ? row.summary_status : 'none',
+      aiScoreStatus: row.summary_status === 'pending' ? (row.summary_error_code === 'SUMMARY_RETRY_WAIT' ? 'retry_wait' : 'queued') : row.summary_stale && !['pending','generating','failed'].includes(String(row.summary_status)) ? 'stale' : row.summary_status === 'ready' && summaryScore(row.summary_status, row.summary_report) === null ? 'insufficient' : typeof row.summary_status === 'string' ? row.summary_status : 'none',
     }]))
   }
 

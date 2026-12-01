@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { questionConversationContext } from '../utils/question-conversation'
-import { getLiveInterviewTranscription } from '../api'
+import { getLiveInterviewTranscription, retryRoleReview, type RoleReviewProgress } from '../api'
+import RoleReviewProgressPanel from '../components/RoleReviewProgress.vue'
 import { correctTranscriptRoles, type CompletionReview, type LiveInterviewView } from '../api'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
@@ -191,12 +192,24 @@ const pendingAudioCount = ref(0)
 const pendingTranscriptionCount = ref(0)
 const retryingTranscriptionCount = ref(0)
 const transcriptionProgressWarning = ref('')
+const roleReviewProgress = ref<RoleReviewProgress | null>(null)
+const roleReviewProgressLoaded = ref(false)
+const retryingRoleReview = ref(false)
+async function retryFailedRoleReview() {
+  if (retryingRoleReview.value || !sessionId.value) return
+  retryingRoleReview.value = true
+  try {
+    roleReviewProgress.value = await retryRoleReview(sessionId.value)
+    await refreshTranscription()
+  } catch (cause) { error.value = describeApiFailure(cause, '重新识别提交失败').message }
+  finally { retryingRoleReview.value = false }
+}
 let transcriptionPollTimer: ReturnType<typeof setTimeout> | undefined
 let transcriptionPollRunning = false
 function scheduleTranscriptionPoll(delay = 2500) {
   if (transcriptionPollTimer) clearTimeout(transcriptionPollTimer)
   transcriptionPollTimer = undefined
-  if (!disposed && sessionId.value && status.value !== 'completed') transcriptionPollTimer = setTimeout(() => void refreshTranscription(), delay)
+  if (!disposed && sessionId.value && (status.value !== 'completed' || !roleReviewProgressLoaded.value || roleReviewProgress.value && ['pending', 'processing'].includes(roleReviewProgress.value.status))) transcriptionPollTimer = setTimeout(() => void refreshTranscription(), delay)
 }
 async function refreshTranscription() {
   if (transcriptionPollRunning || disposed || !sessionId.value || getWorkspaceContext().revision !== workspace.revision) return
@@ -211,6 +224,8 @@ async function refreshTranscription() {
     else segments.value = mergePolledLiveSegments(segments.value, result.segments)
     pendingTranscriptionCount.value = result.pendingCount
     retryingTranscriptionCount.value = result.retryingCount
+    roleReviewProgress.value = result.roleReviewProgress ?? null
+    roleReviewProgressLoaded.value = true
     transcriptionProgressWarning.value = ''
   } catch {
     if (!disposed) transcriptionProgressWarning.value = '转写进度暂时不可用，录音保存不受影响。'
@@ -1152,7 +1167,9 @@ onUnmounted(() => {
       <div v-if="status === 'reviewing'" class="loading-note" role="status">
         <template v-if="!completionReview || completionReview.phase === 'processing'">录音正在保存或自动整理，尚未最终结束。</template>
         <template v-else-if="completionReview.phase === 'failed'">处理失败：{{ completionReview.error }}。可在面试总结中重新评分以重试。</template>
-        <template v-else>角色自动识别已完成，{{ completionReview.unresolvedCount }} 条不确定发言将保留原文但不作为评分证据，不影响结束面试。</template>
+        <template v-else-if="roleReviewProgress && ['pending', 'processing'].includes(roleReviewProgress.status)">转写已保存，角色识别正在后台继续。</template>
+        <template v-else-if="roleReviewProgress?.failed">角色补识别有失败片段，原文已保留，可重试或人工确认。</template>
+        <template v-else>{{ completionReview.unresolvedCount }} 条不确定发言保留原文，不作为确定评分证据。</template>
       </div>
       <div v-if="uploadRetryNotice" class="loading-note" role="status">{{ uploadRetryNotice }}</div>
       <div v-if="pendingAudioCount || localCacheWarning" class="loading-note" role="status">
@@ -1165,6 +1182,7 @@ onUnmounted(() => {
         <span v-if="transcriptionProgressWarning">{{ transcriptionProgressWarning }}</span>
       </div>
       <button v-if="status === 'recording' && (audioWarning || streamingWarning || streamingState !== 'ready')" class="btn btn-ghost btn-sm" type="button" @click="reconnectAudio">{{ streamingState === 'ready' ? '恢复音频' : '重新连接' }}</button>
+      <RoleReviewProgressPanel v-if="roleReviewProgress" :progress="roleReviewProgress" :retrying="retryingRoleReview" @retry="retryFailedRoleReview" />
       <section v-if="canStartLiveInterview" class="audio-capture-settings audio-settings-toolbar" aria-label="面试音频采集设置">
         <div class="audio-setting-row">
           <label class="audio-setting-field"><span>采集方式</span>
@@ -1224,7 +1242,7 @@ onUnmounted(() => {
             <div v-if="!utterances.length && !streamingText" class="room-empty">{{ interviewCancelled ? '面试已取消，不能创建实时面试会话。' : interviewCompleted ? '该面试已完成，暂无实时面试记录，不能重新创建实时会话。' : '暂无转写记录' }}</div>
             <article v-for="segment in utterances" :key="segment.id" class="utterance" :data-role="segment.role">
               <div class="utterance-head"><strong>{{ segment.role==='candidate'?'候选人':segment.role==='interviewer'?'面试官':'待确认' }}<span class="utterance-source">{{ segment.audioSource ? sourceLabels[segment.audioSource] : '历史记录 / 手动记录' }}</span></strong><small>{{ formatTimestamp(segment.startMs) }}–{{ formatTimestamp(segment.endMs) }} · {{ segment.final?'发言已结束':'正在继续...' }}</small></div>
-              <div class="utterance-identity"><span :title="segment.roleReview?.reason">{{ speakerLabel(segment) }}</span><strong v-if="needsRoleReview(segment)" class="role-review-badge">{{ segment.roleReview?.failure ? '识别未完成' : '角色不确定' }}</strong><span v-if="segment.sourceIds.length > 1">已合并 {{ segment.sourceIds.length }} 段</span><span v-if="segment.role !== 'unknown' && segment.confidence < 1">角色为自动识别，可人工校正</span><span v-if="segment.overlapping" class="overlap-badge">重叠发言</span></div>
+              <div class="utterance-identity"><span :title="segment.roleReview?.reason">{{ speakerLabel(segment) }}</span><strong v-if="needsRoleReview(segment)" class="role-review-badge">{{ segment.roleReview?.executionStatus && segment.roleReview.executionStatus !== 'succeeded' ? speakerRoleReviewLabel(segment) : segment.roleReview?.failure ? '识别未完成' : '角色不确定' }}</strong><span v-if="segment.sourceIds.length > 1">已合并 {{ segment.sourceIds.length }} 段</span><span v-if="segment.role !== 'unknown' && segment.confidence < 1">角色为自动识别，可人工校正</span><span v-if="segment.overlapping" class="overlap-badge">重叠发言</span></div>
               <template v-if="applicableAnalyses[segment.id]?.transcriptRefinement">
                 <TranscriptRefinementEditor :segment-id="segment.id" :refinement="applicableAnalyses[segment.id]!.transcriptRefinement!" :source-segments="analysisSourceSegments(segment)" :label="segment.role === 'interviewer' ? '整理后的发言' : '整理后的回答'" :disabled="analyzingId === segment.id" @editing-change="editingRefinements[segment.id] = $event" @saved="analyses[segment.id] = { ...analyses[segment.id]!, transcriptRefinement: $event }" />
                 <details class="answer-original">

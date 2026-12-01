@@ -8,6 +8,9 @@ describe('corrected transcript read path', () => {
     const calls: string[] = []
     const pool = { async query(sql: string) {
       calls.push(sql)
+      if (sql.startsWith('SELECT error FROM interview_audio_transcription_jobs')) return { rows: [] }
+      if (sql.startsWith('SELECT turns FROM interview_transcript_versions')) return { rows: [{ turns: [] }] }
+      if (sql.startsWith('SELECT audio_source,source_multiple_speakers')) return { rows: [] }
       if (sql.startsWith('SELECT * FROM interview_live_sessions')) return { rows: [{ id: 'session-1', interview_id: 'interview-1',
         status: 'completed', external_status: 'ready', started_at: '2026-11-04T00:00:00Z', created_by: 'user-1',
         current_question: '请介绍项目。', corrected_transcript_version_id: 'version-1' }] }
@@ -30,12 +33,14 @@ describe('corrected transcript read path', () => {
 
   it('does not let summary generation claim before transcript postprocessing completes', async () => {
     let captured = ''
-    const repository = new InterviewSummaryRepository({ async query(sql: string) {
-      captured = sql
-      return { rows: [] }
-    } } as never)
+    const client = { async query(sql: string) {
+      if (sql.includes("SET summary_status='generating'")) captured = sql
+      return { rows: sql.includes('pg_try_advisory_xact_lock') ? [{ acquired: true }] : [] }
+    }, release() {} }
+    const repository = new InterviewSummaryRepository({ query: client.query, async connect() { return client } } as never)
 
     assert.equal(await repository.claim(), null)
+    assert.ok(captured.includes("r.status IN ('pending','processing')"))
     assert.match(captured, /interview_transcript_postprocess_jobs/u)
     assert.match(captured, /p\.status<>'completed'/u)
   })

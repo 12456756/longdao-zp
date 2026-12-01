@@ -1,6 +1,7 @@
 import { COMMON_CAPABILITY_DIMENSIONS } from '../src/interviews/question-generator.js';
 import { EnterpriseAiStore } from '@smartrecruit-pro/enterprise-ai';
 import { LiveInterviewSessionRepository } from '../src/interviews/live-session-repository.js';
+import { SemanticRoleQueue } from '../src/interviews/semantic-role-queue.js';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { createRequire } from 'node:module';
@@ -101,33 +102,58 @@ async function login(): Promise<void> {
 }
 
 async function createTestInterview(title: string, round = 1): Promise<any> {
+  await login()
   const candidate = await requestJson('POST', '/api/v1/candidates', { fullName: title })
   assert.equal(candidate.status, 201, JSON.stringify(candidate.body))
   const application = await requestJson('POST', '/api/v1/applications', { candidateId: candidate.body.data.id, jobId: 'job-108' })
   assert.equal(application.status, 201, JSON.stringify(application.body))
   const resume = await requestJson('POST', '/api/v1/resumes', { candidateId: candidate.body.data.id, applicationId: application.body.data.id, originalFilename: 'question-fixture.txt', mimeType: 'text/plain', content: 'Java Spring Boot PostgreSQL\n具有五年后端开发经验，熟悉接口设计与数据库优化。' })
   assert.equal(resume.status, 201, JSON.stringify(resume.body))
-  const interview = await requestJson('POST', '/api/v1/interviews', { applicationId: application.body.data.id, round, title, participants: [{ userId: 'user-interviewer', role: 'interviewer' }] })
+  const interview = await requestJson('POST', '/api/v1/interviews', { applicationId: application.body.data.id, round, title, participants: [{ userId: 'user-interviewer', role: 'interviewer', lead: true, sheetTypes: round >= 2 ? ['business', 'hr', 'boss'] : ['hr_screen', 'hiring_department'] }] })
   assert.equal(interview.status, 201, JSON.stringify(interview.body))
   return interview.body.data
+}
+
+async function asInterviewer<T>(action: () => Promise<T>): Promise<T> {
+  const previous = { authHeader, csrfToken, csrfCookieHeader }
+  try {
+    await loginAs('interviewer@smartrecruit.local', 'interviewer123')
+    return await action()
+  } finally {
+    authHeader = previous.authHeader; csrfToken = previous.csrfToken; csrfCookieHeader = previous.csrfCookieHeader
+  }
 }
 
 async function passFinalInterview(applicationId: string): Promise<void> {
   const interviews = (await get('/api/v1/interviews?applicationId=' + applicationId)).body.data
   const currentInterviewerCanConclude = (item: any) => item.round === 2
-    && item.participants.some((participant: any) => participant.userId === 'user-interviewer' && participant.role === 'interviewer')
+    && item.participants.some((participant: any) => participant.userId === 'user-interviewer' && participant.role === 'interviewer' && participant.lead)
   let final = interviews.find(currentInterviewerCanConclude)
   if (!final) {
-    const created = await requestJson('POST', '/api/v1/interviews', { applicationId, round: 2, title: '复试', participants: [{ userId: 'user-interviewer', role: 'interviewer' }] })
+    const created = await requestJson('POST', '/api/v1/interviews', { applicationId, round: 2, title: '复试', participants: [{ userId: 'user-interviewer', role: 'interviewer', lead: true, sheetTypes: ['business', 'hr', 'boss'] }] })
     assert.equal(created.status, 201, JSON.stringify(created.body))
     final = created.body.data
   }
+  if (final.status === 'completed') return
+  const feedback = (await get(`/api/v1/interviews/${final.id}`)).body.data.feedback
   const requiredInterviewers = final.participants.filter((participant: any) => participant.required !== false && (participant.role ?? 'interviewer') === 'interviewer')
   for (const interviewer of requiredInterviewers) {
-    assert.equal((await requestJson('POST', `/api/v1/interviews/${final.id}/feedback`, { interviewerId: interviewer.userId, overallScore: 90, recommendation: 'yes' })).status, 200)
-    assert.equal((await requestJson('POST', `/api/v1/interviews/${final.id}/lock-feedback`, { interviewerId: interviewer.userId })).status, 200)
+    if (feedback.some((item: any) => item.interviewerId === interviewer.userId && item.status === 'locked')) continue
+    await submitAndLockFeedback(final.id, interviewer.userId)
   }
-  assert.equal((await requestJson('POST', `/api/v1/interviews/${final.id}/conclude`, { outcome: 'offer' })).status, 200)
+  const concluded = await asInterviewer(() => requestJson('POST', `/api/v1/interviews/${final.id}/conclude`, { outcome: 'offer' }))
+  assert.equal(concluded.status, 200, JSON.stringify(concluded.body))
+}
+
+async function submitAndLockFeedback(interviewId: string, interviewerId = 'user-interviewer') {
+  assert.equal(interviewerId, 'user-interviewer', 'fixture must use the seeded interviewer')
+  return asInterviewer(async () => {
+    const submitted = await requestJson('POST', `/api/v1/interviews/${interviewId}/feedback`, { interviewerId, overallScore: 90, recommendation: 'yes' })
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body))
+    const locked = await requestJson('POST', `/api/v1/interviews/${interviewId}/lock-feedback`, { interviewerId })
+    assert.equal(locked.status, 200, JSON.stringify(locked.body))
+    return { submitted, locked }
+  })
 }
 
 async function sendOfferEmail(offerId: string, input: { to?: string; subject?: string; markdown?: string; html?: string } = {}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: any }> {
@@ -392,7 +418,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
       await login();
       const payload = { title: 'CSRF 测试岗位', departmentId: '数据平台', headcount: 1, employmentType: 'full_time', workMode: 'hybrid', justification: 'csrf' };
 
-      const missingOrigin = await requestJson('POST', '/api/v1/recruitment-requests', payload);
+      const missingOrigin = await requestJson('POST', '/api/v1/recruitment-requests', payload, { origin: '' });
       assert.equal(missingOrigin.status, 403);
       assert.equal(missingOrigin.body.error.code, 'CSRF_ORIGIN_MISMATCH');
 
@@ -403,7 +429,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
       const csrfCookie = (Array.isArray(setCookie) ? setCookie : [setCookie]).find((value) => value?.startsWith('smartrecruit_csrf='))?.split(';')[0];
       assert.ok(csrfCookie);
 
-      const missingToken = await requestJson('POST', '/api/v1/recruitment-requests', payload, { origin: 'http://allowed.example.test', cookie: csrfCookie! });
+      const missingToken = await requestJson('POST', '/api/v1/recruitment-requests', payload, { origin: 'http://allowed.example.test', cookie: csrfCookie!, 'x-csrf-token': '' });
       assert.equal(missingToken.status, 403);
       assert.equal(missingToken.body.error.code, 'CSRF_TOKEN_INVALID');
 
@@ -445,7 +471,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
     }
   });
 
-  it('reports configured external services without degrading', async () => {
+  it('reports OCR configuration but never uses global model credentials as platform authorization', async () => {
     const keys = ['OCR_SERVICE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_MODEL'];
     const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
     process.env.OCR_SERVICE_URL = 'http://127.0.0.1:9/ocr';
@@ -455,7 +481,8 @@ describe('Phase 1 API', { concurrency: false }, () => {
     try {
       const response = await get('/api/v1/ready');
       assert.equal(response.status, 200);
-      assert.equal(response.body.data.checks.externalServices.llm, 'ok');
+      assert.equal(response.body.data.checks.externalServices.llm, 'not_configured');
+      assert.equal(response.body.data.status, 'degraded');
       assert.equal(response.body.data.checks.externalServices.ocr, 'ok');
     } finally {
       for (const key of keys) {
@@ -647,7 +674,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
     const applications = await get('/api/v1/applications')
     const application = applications.body.data.find((item: any) => item.status === 'human_review')
     assert.ok(application)
-    const created = await requestJson('POST', '/api/v1/interviews', { applicationId: application.id, round: 2, title: '技术面', type: 'technical', participants: [{ userId: 'user-interviewer', name: '林晓', role: 'interviewer' }] })
+    const created = await requestJson('POST', '/api/v1/interviews', { applicationId: application.id, round: 2, title: '技术面', type: 'technical', participants: [{ userId: 'user-interviewer', name: '林晓', role: 'interviewer', lead: true, sheetTypes: ['business', 'hr', 'boss'] }] })
     assert.equal(created.status, 201)
     const interviewId = created.body.data.id
 
@@ -657,11 +684,42 @@ describe('Phase 1 API', { concurrency: false }, () => {
     assert.equal(detail.body.data.application.id, application.id)
     assert.equal(detail.body.data.feedbackStatus, 'pending')
     assert.deepEqual(detail.body.data.feedback, [])
-    assert.equal((await requestJson('POST', `/api/v1/interviews/${interviewId}/feedback`, { interviewerId: 'user-interviewer', overallScore: 90, recommendation: 'yes' })).body.data.status, 'submitted')
-    assert.equal((await requestJson('POST', `/api/v1/interviews/${interviewId}/lock-feedback`, { interviewerId: 'user-interviewer' })).body.data.status, 'locked')
-    assert.equal((await requestJson('POST', `/api/v1/interviews/${interviewId}/conclude`, { outcome: 'offer' })).body.data.status, 'completed')
+    const forbidden = await requestJson('POST', `/api/v1/interviews/${interviewId}/feedback`, { interviewerId: 'user-interviewer', overallScore: 90, recommendation: 'yes' })
+    assert.equal(forbidden.status, 403)
+    assert.equal(forbidden.body.error.code, 'INTERVIEW_RESPONSIBILITY_REQUIRED')
+    const { submitted, locked } = await submitAndLockFeedback(interviewId)
+    assert.equal(submitted.body.data.status, 'submitted')
+    assert.equal(locked.body.data.status, 'locked')
+    const concluded = await asInterviewer(() => requestJson('POST', `/api/v1/interviews/${interviewId}/conclude`, { outcome: 'offer' }))
+    assert.equal(concluded.status, 200, JSON.stringify(concluded.body))
+    assert.equal(concluded.body.data.status, 'completed')
     const updated = await get('/api/v1/applications')
     assert.equal(updated.body.data.find((item: any) => item.id === application.id).status, 'offer_approval')
+  })
+
+  it('authorizes role review retries before changing a queue and rejects foreign sessions and invalid CSRF', async t => {
+    const interview = await createTestInterview('角色识别重试接口隔离面试')
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+    const foreignId = '22222222-2222-4222-8222-222222222222'
+    const retried: string[] = []
+    t.mock.method(LiveInterviewSessionRepository.prototype, 'get', async (id: string) => ({ session: {
+      id, interviewId: id === sessionId ? interview.id : 'foreign-interview', status: 'completed', externalStatus: 'ready',
+      startedAt: '2026-11-30T00:00:00Z', createdBy: 'user-recruiter', currentQuestion: '',
+    }, segments: [] }))
+    t.mock.method(SemanticRoleQueue.prototype, 'retryFailed', async (id: string) => {
+      retried.push(id)
+      return { status: 'pending' as const, total: 8, completed: 6, pending: 2, failed: 0, uncertain: 0, retrying: 0 }
+    })
+    const path = `/api/v1/interview-live-sessions/${sessionId}/role-review-retry`
+    const accepted = await requestJson('POST', path, {})
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body))
+    assert.equal(accepted.body.data.completed, 6)
+    assert.equal(accepted.body.data.pending, 2)
+    const foreign = await requestJson('POST', `/api/v1/interview-live-sessions/${foreignId}/role-review-retry`, {})
+    assert.equal(foreign.status, 404, JSON.stringify(foreign.body))
+    assert.equal((await requestJson('POST', path, {}, { 'x-csrf-token': 'invalid' })).status, 403)
+    assert.equal((await requestJson('POST', path, {}, { authorization: 'Bearer invalid' })).status, 401)
+    assert.deepEqual(retried, [sessionId])
   })
 
   it('generates advisory interview questions without changing application status', async t => {
@@ -780,7 +838,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
     t.mock.method(EnterpriseAiStore.prototype, 'runtimeEnv', async () => ({ OPENAI_BASE_URL: 'https://tenant-model.example.test/v1', OPENAI_API_KEY: 'tenant-only-key', OPENAI_MODEL: 'tenant-only-model' }));
     const initial = await createTestInterview('两轮题库隔离面试');
     const savedInitial = (await get('/api/v1/interviews/' + initial.id + '/questions')).body.data;
-    const created = await requestJson('POST', '/api/v1/interviews', { applicationId: initial.applicationId, title: '第二轮复试测试', round: 2, participants: initial.participants });
+    const created = await requestJson('POST', '/api/v1/interviews', { applicationId: initial.applicationId, title: '第二轮复试测试', round: 2, participants: initial.participants.map((person: any) => ({ ...person, sheetTypes: ['business', 'hr', 'boss'] })) });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     const interview = created.body.data;
     const questions = [
@@ -1118,11 +1176,12 @@ describe('Phase 1 API', { concurrency: false }, () => {
     await requestJson('PATCH', `/api/v1/offers/${created.body.data.id}`, { templateFields: { supervisorName: '王经理' } })
     const templateHtml = '<h1>Offer 通知</h1><p>模板正文标记：offer-template-body</p><p>薪资：入职前 {{probationSalaryMonths}} 个月税前薪资为 {{probationSalary}} 元/月；转正后或自第 {{formalSalaryStartMonth}} 个月起，税前薪资调整为 {{formalSalary}} 元/月。</p><p>{{报到日期}} {{报到时间}} 前，前往 杭州市余杭区城投未来之星C2幢21楼2105室 办理报到手续。</p><p>抬头：{{发票抬头}} / {{invoiceTitle}}</p><p>税号：{{企业税号}} / {{taxNumber}}</p><p>上级：{{直属上级姓名}}（{{直属上级职务}}）；试用期{{试用期时长}}；前{{试用期薪资适用月数}}个月；第{{转正后薪资生效月份}}个月起；每月{{发薪日}}日</p><ul><li>{{候选人姓名}}</li><li>{{岗位名称}}</li><li>{{试用期月薪}}</li><li>{{转正后月薪}}</li><li>{{其他福利或约定}}</li><li>{{入职材料}}</li><li>{{bankName}}</li></ul>'
     const customMonth = await requestJson('PATCH', `/api/v1/offers/${created.body.data.id}`, { templateFields: { formalSalaryStartMonth: '12' } })
-    assert.equal(customMonth.status, 200, JSON.stringify(customMonth.body))
+    assert.equal(customMonth.status, 400, JSON.stringify(customMonth.body))
+    assert.equal(customMonth.body.error.code, 'OFFER_SALARY_INVALID')
     const resetMonth = await requestJson('PATCH', `/api/v1/offers/${created.body.data.id}`, { templateFields: { formalSalaryStartMonth: '' } })
     assert.equal(resetMonth.status, 200, JSON.stringify(resetMonth.body))
     const savedTiming = (await get(`/api/v1/offers/${created.body.data.id}`)).body.data.versions[0].templateFields
-    assert.equal(savedTiming.formalSalaryStartMonth, '')
+    assert.equal(savedTiming.formalSalaryStartMonth, '4')
     assert.equal(savedTiming.probationDuration, '3个月')
     const referencedHtml = templateHtml.replace(/\{\{\s*([^{}]+?)\s*\}\}/gu, (token, key: string) => '<span data-offer-variable="' + key + '">' + token + '</span>')
     const referenceCount = [...templateHtml.matchAll(/\{\{/gu)].length
@@ -1597,9 +1656,9 @@ describe('Phase 1 API', { concurrency: false }, () => {
 
     // 历史角色不再限制同一公司的部门数据。
     await loginAs('manager@smartrecruit.local', 'manager123');
-    const foreignInterviewCreate = await requestJson('POST', '/api/v1/interviews', { applicationId: foreignApplicationId, title: '同企业补面', participants: [{ userId: 'user-interviewer', role: 'interviewer' }] });
+    const foreignInterviewCreate = await requestJson('POST', '/api/v1/interviews', { applicationId: foreignApplicationId, title: '同企业补面', participants: [{ userId: 'user-interviewer', role: 'interviewer', lead: true, sheetTypes: ['business', 'hr', 'boss'] }] });
     assert.equal(foreignInterviewCreate.status, 201, JSON.stringify(foreignInterviewCreate.body));
-    const ownInterviewCreate = await requestJson('POST', '/api/v1/interviews', { applicationId: techApplicationId, title: '本部门补面', participants: [{ userId: 'user-interviewer', role: 'interviewer' }] });
+    const ownInterviewCreate = await requestJson('POST', '/api/v1/interviews', { applicationId: techApplicationId, title: '本部门补面', participants: [{ userId: 'user-interviewer', role: 'interviewer', lead: true, sheetTypes: ['business', 'hr', 'boss'] }] });
     assert.equal(ownInterviewCreate.status, 201, '本部门仍可正常新建面试');
     await login();
 

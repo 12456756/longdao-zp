@@ -56,3 +56,31 @@ test('双输出参数和无效上限不能绕过平台成本保护',async()=>{
   await request('https://fixture.invalid',{body:JSON.stringify({messages:[],...patch})});assert.equal(body.max_tokens,32);assert.equal(body.max_completion_tokens,32);
  }
 });
+
+test('only zero-unit completed read-only analysis can opt into bounded recovery', async () => {
+ const key='summary:fixture:1', fingerprint=(await import('node:crypto')).createHash('sha256').update(JSON.stringify([1,{revision:1},null])).digest('hex')
+ const previous={fingerprint,state:'uncertain',units:'0',attempt:1,finished_at:new Date()}
+ const input={organizationId:'org',operation:'interview_summary',key,fingerprint:{revision:1},retryUncertainAnalysis:true}
+ function fixture(patch={}) {
+  const calls=[]
+  const db={query:async(sql,values)=>{
+   calls.push({sql,values})
+   if(sql.startsWith('SELECT id FROM public.organizations'))return {rows:[{id:'org'}]}
+   if(sql.startsWith('SELECT * FROM public.billing_tasks'))return {rows:[{...previous,...patch}]}
+   if(sql.includes('count(*) FILTER'))return {rows:[{concurrent:0,daily:'0'}]}
+   if(sql.startsWith('INSERT INTO public.billing_tasks'))return {rows:[{id:'next'}]}
+   return {rows:[]}
+  }}
+  const store=new BillingStore({});store.transaction=action=>action(db);store.policy=async()=>({version:'1',config:config()})
+  return {store,calls}
+ }
+ const f=fixture();assert.equal((await f.store.reserve(input)).id,'next')
+ assert.equal(f.calls.find(c=>c.sql.startsWith('INSERT')).values[10],2)
+ assert.ok(!f.calls.some(c=>c.sql.startsWith('UPDATE public.billing_tasks')))
+ for(const patch of [{state:'reserved'},{units:'1'},{attempt:3},{finished_at:null}])await assert.rejects(fixture(patch).store.reserve(input),{code:'BILLING_TASK_EXISTS'})
+ await assert.rejects(fixture().store.reserve({...input,retryUncertainAnalysis:false}),{code:'BILLING_TASK_EXISTS'})
+ await assert.rejects(fixture().store.reserve({...input,operation:'resume_analysis'}),{code:'BILLING_TASK_EXISTS'})
+ assert.equal((await fixture().store.reserve({...input,operation:'transcript_processing'})).id,'next')
+ const replay=await fixture({state:'settled',result:{score:82}}).store.reserve(input)
+ assert.deepEqual(replay,{replayed:true,result:{score:82}})
+})

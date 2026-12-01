@@ -67,10 +67,11 @@ test('account credential changes preserve identity, require delivered account-bo
   const path = join(directory, 'auth.json')
   const store = new LocalAuthSessionStore(path)
   let code = '', rejectMail = false, holdMail: Promise<void> | undefined
+  let notifyMailStarted: (() => void) | undefined
   const verificationService = new EmailVerificationService(store, { async send(input) {
     code = input.markdown.match(/\*\*(\d{6})\*\*/u)![1]!
     if (rejectMail) throw new Error('SMTP secret must never appear in the API error')
-    if (holdMail) await holdMail
+    if (holdMail) { notifyMailStarted?.(); await holdMail }
   } }, env)
   const service = new AuthService(store, { env, verificationService })
   const original = (await store.findUserByEmailPassword('admin@smartrecruit.local', 'admin123'))!
@@ -98,8 +99,10 @@ test('account credential changes preserve identity, require delivered account-bo
   await age()
   let releaseMail!: () => void
   holdMail = new Promise<void>(resolve => { releaseMail = resolve })
+  const mailStarted = new Promise<void>(resolve => { notifyMailStarted = resolve })
   const pendingMail = service.requestEmailChangeCode(auth, request)
-  for (let i = 0; i < 100 && (await snapshot()).emailVerificationChallenges.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  await Promise.race([mailStarted, pendingMail])
+  assert.equal((await snapshot()).emailVerificationChallenges.length, 2)
   await assert.rejects(service.confirmEmailChange(auth, { ...request, verificationCode: code }), { code: 'INVALID_VERIFICATION_CODE' })
   releaseMail(); await pendingMail; holdMail = undefined
   await assert.rejects(service.requestEmailChangeCode(auth, request), { code: 'VERIFICATION_RATE_LIMITED' })

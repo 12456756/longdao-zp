@@ -8,7 +8,7 @@ import { SemanticRoleReviewer } from './semantic-role-review.js'
 const job: TranscriptPostprocessJob = { sessionId: 'session-1', applicationId: 'application-1',
   claim: 'claim-1', attempts: 1, phase: 'offline_reidentification' }
 
-function fixture(speakerConfirmed: boolean, reviewer?: SemanticRoleReviewer) {
+function fixture(speakerConfirmed: boolean, reviewer?: SemanticRoleReviewer, deferRoleReview = false) {
   const snapshot: RawTranscriptSnapshot = {
     fingerprint: 'fingerprint-1',
     sessionDurationMs: 5000,
@@ -34,11 +34,20 @@ function fixture(speakerConfirmed: boolean, reviewer?: SemanticRoleReviewer) {
     { async reidentify() { return { segments: [], warnings: [], routes: [] } } },
     { async correct({ turns }) { return { turns, corrections: [], uncertainties: [], warnings: [] } } },
     { async getApplicationJobContext() { return null } }, async () => reviewer
-      ? ({ OPENAI_BASE_URL: 'https://model.test/v1', OPENAI_API_KEY: 'test', OPENAI_MODEL: 'test-model' }) : ({}), reviewer)
+      ? ({ OPENAI_BASE_URL: 'https://model.test/v1', OPENAI_API_KEY: 'test', OPENAI_MODEL: 'test-model' }) : ({}), reviewer, undefined, deferRoleReview)
   return { service, getPublished: () => published }
 }
 
 describe('interview transcript postprocess service role review', () => {
+  it('publishes text immediately when role review is deferred to the durable queue', async () => {
+    let calls = 0
+    const f = fixture(false, new SemanticRoleReviewer(async () => { calls++; throw new Error('must not wait for model') }), true)
+    await f.service.processPending()
+    assert.equal(calls, 0)
+    assert.equal(f.getPublished()?.turns[0]?.roleReview?.executionStatus, 'pending')
+    assert.equal(f.getPublished()?.turns[0]?.role, 'unknown')
+    assert.equal(f.getPublished()?.evidence.length, 1)
+  })
   it('publishes context-inferred roles and provenance without marking them manually confirmed', async () => {
     const reviewer = new SemanticRoleReviewer(async (_url, init) => {
       const request = JSON.parse(String(init?.body))

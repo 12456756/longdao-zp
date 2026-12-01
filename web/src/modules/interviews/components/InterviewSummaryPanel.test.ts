@@ -61,6 +61,32 @@ describe('inline interview summary', () => {
     await mount(); id.value = 'new'; await flush(); resolve(ready()); await flush()
     expect(root.textContent).toContain('新面试的总结'); expect(root.textContent).not.toContain('候选人有实际项目经验')
   })
+  it.each([['queued', '排队等待评分'], ['retry_wait', '等待自动重试']] as const)('shows %s without an error alert or elapsed time', async (phase, label) => {
+    vi.useFakeTimers()
+    load.mockResolvedValue({ ...ready(), status: 'pending', phase, error: '后台通道繁忙' })
+    await mount()
+    expect(root.textContent).toContain(label)
+    expect(root.querySelector('[role="alert"]')).toBeNull()
+    expect(root.textContent).not.toMatch(/已用时|预计完成|倒计时/)
+    expect(request).not.toHaveBeenCalled()
+  })
+  it('rechecks failed work and shows a later result without submitting another generation', async () => {
+    vi.useFakeTimers()
+    load.mockResolvedValueOnce({ ...ready(), status: 'failed', error: '旧任务失败' }).mockResolvedValue(ready())
+    await mount()
+    expect(root.textContent).toContain('分析失败')
+    await vi.advanceTimersByTimeAsync(30000); await flush()
+    expect(root.querySelector('.report-score')?.textContent).toContain('82')
+    expect(request).not.toHaveBeenCalled()
+  })
+  it('refreshes on focus and removes its listener on unmount', async () => {
+    load.mockResolvedValue(ready()); await mount()
+    window.dispatchEvent(new Event('focus')); await flush()
+    expect(load).toHaveBeenCalledTimes(2)
+    app!.unmount(); app = undefined
+    window.dispatchEvent(new Event('focus')); await flush()
+    expect(load).toHaveBeenCalledTimes(2)
+  })
   it('clears the polling timer on unmount', async () => {
     vi.useFakeTimers(); load.mockResolvedValue({ ...ready(), status: 'generating' }); await mount()
     app!.unmount(); app = undefined; await vi.advanceTimersByTimeAsync(10000)

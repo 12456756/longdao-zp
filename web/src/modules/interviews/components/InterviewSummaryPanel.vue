@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { History, RefreshCw, RotateCw, X } from '@lucide/vue'
 import TranscriptRoleCorrection from './TranscriptRoleCorrection.vue'
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { authSession } from '../../auth/session'
 import { backgroundAudio } from '../utils/background-audio'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
@@ -79,11 +79,12 @@ let version = 0
 let requestVersion = 0
 let readFailures = 0
 const pending = computed(() => view.value?.status === 'pending' || view.value?.status === 'generating' || ['transcribing', 'role_review'].includes(view.value?.phase ?? ''))
-const phaseLabel = computed(() => view.value?.phase === 'transcribing' ? '录音转写中' : view.value?.phase === 'role_review' ? '说话人自动识别中' : '评分中')
+const phaseLabel = computed(() => view.value?.phase === 'queued' ? '排队等待评分' : view.value?.phase === 'retry_wait' ? '等待自动重试' : view.value?.phase === 'transcribing' ? '录音转写中' : view.value?.phase === 'role_review' ? '说话人自动识别中' : view.value?.status === 'pending' ? '排队等待评分' : '评分中')
 function clearTimer() { if (timer) clearTimeout(timer); timer = undefined }
 function schedule(retry = false) {
   clearTimer()
-  if ((audioPending.value || pending.value || retry) && props.open) timer = setTimeout(() => void load(), retry ? Math.min(15000, 2500 * 2 ** Math.min(readFailures - 1, 3)) : 2500)
+  const recovering = view.value?.status === 'failed' || view.value?.stale
+  if ((audioPending.value || pending.value || recovering || retry) && props.open) timer = setTimeout(() => void load(), retry ? Math.min(15000, 2500 * 2 ** Math.min(readFailures - 1, 3)) : recovering && !pending.value ? 30000 : 2500)
 }
 async function load() {
   if (loading.value || busy.value || !props.open) return
@@ -135,7 +136,9 @@ watch(() => [props.open, props.interviewId, props.applicationId, props.stage] as
 watch(() => [props.interviewId, props.open], () => { historyVersion++; historyLoading.value = false; selectedVersion.value = ''; historical.value = null; versions.value = []; historyOpen.value = false })
 watch(view, value => emit('updated', value))
 watch(audioPending, () => { if (props.open) void load() })
-onUnmounted(() => { version++; reviewVersion++; historyVersion++; clearTimer() })
+function refreshOnFocus() { if (props.open) void load() }
+onMounted(() => window.addEventListener('focus', refreshOnFocus))
+onUnmounted(() => { version++; reviewVersion++; historyVersion++; clearTimer(); window.removeEventListener('focus', refreshOnFocus) })
 </script>
 
 <template>
@@ -157,7 +160,7 @@ onUnmounted(() => { version++; reviewVersion++; historyVersion++; clearTimer() }
         <p v-if="historical" class="loading-note">正在查看历史报告，不代表当前评分。</p>
         <p v-if="view?.stale && !historical" class="loading-note" role="status">角色或转写已更新，当前保留的是上一版报告，需重新评分。</p>
         <p v-if="audioPending" class="loading-note" role="status">录音仍在后台保存，会话结束后自动生成完整对话总结。</p>
-        <p v-if="error || view?.error" class="error-note" role="alert">{{ error || view?.error }}</p>
+        <p v-if="error || (view?.error && !pending)" class="error-note" role="alert">{{ error || view?.error }}</p>
         <p v-if="pending" class="loading-note" role="status">{{ phaseLabel }}，完成后自动更新结果。<template v-if="!embedded">可以关闭窗口，稍后查看结果。</template></p>
         <p v-else-if="loading && !view" class="loading-note">正在读取面试总结...</p>
         <div v-else-if="!report && !pending && !audioPending && !error && view?.status !== 'failed'" class="summary-empty"><p>{{ view?.sessionId ? '尚无面试总结。' : '尚无已保存的面试录音' }}</p><slot name="empty-action" v-if="!view?.sessionId" /></div>

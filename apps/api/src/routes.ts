@@ -42,7 +42,8 @@ import { PostgresDingTalkJobSyncRepository } from './integrations/dingtalk/postg
 import { MemoryDingTalkJobSyncRepository } from './integrations/dingtalk/memory-job-sync.js';
 import { createInterviewQuestionGenerator, generateLocalInterviewQuestions, InterviewQuestionGenerationError, loadInterviewQuestionGeneratorConfig, questionsForInterviewGroup, replaceInterviewQuestionGroup, type InterviewQuestionConversationMessage, type InterviewQuestionGroup } from './interviews/question-generator.js';
 import { createInterviewAnswerAnalyzer, InterviewAnswerAnalysisError, loadInterviewAnswerAnalyzerConfig } from './interviews/answer-analyzer.js';
-import { createConfiguredLiveSemanticRoleReviewer } from './interviews/live-semantic-role-review.js';
+import { queueSemanticRoles } from './interviews/semantic-role-review.js';
+import { SemanticRoleQueue } from './interviews/semantic-role-queue.js';
 import { analyzeActualAnswer } from './interviews/actual-answer-analysis.js';
 import { selectUtteranceSegments } from './interviews/utterance-segments.js';
 import { createJobSpecGenerator, generateLocalJobSpec, JobSpecGenerationError, loadJobSpecGeneratorConfig } from './recruiting/job-spec-generator.js';
@@ -59,6 +60,8 @@ import { MemoryInterviewQuestionSetRepository, PostgresInterviewQuestionSetRepos
 import type { GeneratedInterviewQuestion } from './interviews/question-generator.js';
 import { createConfiguredQuestionSheetService } from './interviews/question-sheet-runtime.js';
 import { createConfiguredQuestionPreparationService } from './interviews/question-preparation-runtime.js';
+import { summaryDiagnostics } from './interviews/interview-summary-diagnostics.js'
+import { InterviewSummaryRecovery } from './interviews/interview-summary-recovery.js';
 import { InterviewSummaryRepository } from './interviews/interview-summary-repository.js';
 import { createConfiguredInterviewSummaryService } from './interviews/interview-summary-service.js';
 import { createLiveInterviewAudioStorage } from './interviews/live-audio-storage.js';
@@ -85,7 +88,7 @@ function originIsStrict(): boolean {
 }
 
 export function createRouteMiddleware(pool: Pool, authService: AuthService): { middleware: Middleware; close(): Promise<void> } {
-const reviewLiveRoles = createConfiguredLiveSemanticRoleReviewer(pool);
+const roleReviewQueue = new SemanticRoleQueue(pool);
 const recruitingService = new RecruitingService(undefined, undefined, undefined,
   process.env.NODE_ENV === 'test' ? undefined : new NormalizedRecruitingRepository(pool));
 const resumeImportPool = process.env.NODE_ENV === 'test' ? undefined : pool;
@@ -1488,6 +1491,20 @@ const routeMiddleware: Middleware = async (context, next) => {
         : await questionPreparations.status(preparationMatch[1]!, context.url.searchParams.get('materials') === '1');
       sendSuccess(context, result, method === 'POST' && ['queued', 'generating'].includes(result.status) ? 202 : 200); return;
     }
+    if(path === '/api/v1/interviews/summary-recovery/diagnostics' && method === 'GET') {
+      await requireAiAdmin();
+      sendSuccess(context, await summaryDiagnostics(pool,auth.user.workspaceId!)); return;
+    }
+    const recoveryMatch = path.match(/^\/api\/v1\/interviews\/summary-recovery\/batches(?:\/([0-9a-f-]{36})\/(confirm|pause|resume))?$/i);
+    if (recoveryMatch && (method === 'GET' || method === 'POST')) {
+      await requireAiAdmin();
+      const recovery = new InterviewSummaryRecovery(pool);
+      if (recoveryMatch[1]) {
+        if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '请使用 POST');
+        sendSuccess(context, await recovery.transition(auth.user.workspaceId!, auth.user.id, recoveryMatch[1], recoveryMatch[2]!.toLowerCase() as 'confirm'|'pause'|'resume'));
+      } else sendSuccess(context, method === 'GET' ? await recovery.list(auth.user.workspaceId!) : await recovery.preview(auth.user.workspaceId!, auth.user.id, await readJson(context)), method === 'POST' ? 201 : 200);
+      return;
+    }
     const summaryHistoryMatch = path.match(/^\/api\/v1\/interviews\/([^/]+)\/summary\/versions$/);
     if (summaryHistoryMatch && method === 'GET') {
       requireRole(auth, INTERVIEW_WRITE_ROLES);
@@ -1576,7 +1593,8 @@ const routeMiddleware: Middleware = async (context, next) => {
       // Read progress first, so a completed queue cannot accompany an older transcript snapshot.
       const progress = await liveAudioTranscriptions.progress(liveSessionPath.sessionId);
       const latest = await liveInterviewSessions.get(liveSessionPath.sessionId);
-      sendSuccess(context, { ...progress, ...latest });
+      const roleReviewProgress = await roleReviewQueue.progress(liveSessionPath.sessionId);
+      sendSuccess(context, { ...progress, ...latest, roleReviewProgress });
       return;
     }
     if (liveSessionPath && method === 'GET' && !liveSessionPath.action) { requireRole(auth, INTERVIEW_WRITE_ROLES); const result=await liveInterviewSessions.get(liveSessionPath.sessionId); await recruiting.assertInterviewInScope(result.session.interviewId, departmentScope(auth)); sendSuccess(context,result); return; }
@@ -1608,6 +1626,13 @@ const routeMiddleware: Middleware = async (context, next) => {
         || body.turnIds.some(id => typeof id !== 'string' || id.length > 200)
         || (body.role !== 'candidate' && body.role !== 'interviewer')) throw new HttpError(400, 'INVALID_INPUT', '转写版本、片段或说话角色无效')
       sendSuccess(context, await liveInterviewSessions.correctTranscriptRoles(liveSessionPath.sessionId, body.versionId, body.turnIds as string[], body.role, auth.user.id))
+      return
+    }
+    if (liveSessionPath && method === 'POST' && liveSessionPath.action === 'role-review-retry') {
+      requireRole(auth, INTERVIEW_WRITE_ROLES)
+      const current = await liveInterviewSessions.get(liveSessionPath.sessionId)
+      await recruiting.assertInterviewInScope(current.session.interviewId, departmentScope(auth))
+      sendSuccess(context, await roleReviewQueue.retryFailed(liveSessionPath.sessionId))
       return
     }
     if (liveSessionPath && method === 'POST' && liveSessionPath.action === 'question') { requireRole(auth, INTERVIEW_WRITE_ROLES); const current=await liveInterviewSessions.get(liveSessionPath.sessionId); await recruiting.assertInterviewInScope(current.session.interviewId, departmentScope(auth)); const body=await readJson(context); const question=String(body.question ?? '').trim(); if(!question||question.length>2000) throw new HttpError(400,'INVALID_INPUT','问题不能为空且不能超过 2000 个字符'); const source=body.source==='ai_adopted'?'ai_adopted':'manual'; const segmentId=typeof body.segmentId==='string'?body.segmentId:null; sendSuccess(context,await liveInterviewSessions.setCurrentQuestion(liveSessionPath.sessionId,question,source,auth.user.id,segmentId)); return; }
@@ -1685,7 +1710,7 @@ const routeMiddleware: Middleware = async (context, next) => {
           if ((!item.roleReview && item.confidence === 1) || (item.speakerConfirmed && /(^|:)voice_/.test(item.speakerId))) known[item.speakerId] = item.role;
           else if (/(^|:)voice_/.test(item.speakerId) && item.confidence >= 0.6 && !item.roleReview) inferred[item.speakerId] = item.role;
         }
-        const mapped = await reviewLiveRoles(liveSessionPath.sessionId, mapAudioSourceRoles(transcribed, source, known, inferred), latest.segments);
+        const mapped = queueSemanticRoles(mapAudioSourceRoles(transcribed, source, known, inferred));
         const saved = [];
         for (const item of mapped) saved.push(await liveInterviewSessions.addSegment(liveSessionPath.sessionId, { speakerId: stableRoleSpeakerId(item), role: item.role, confidence: item.confidence, text: item.text, startMs: item.startMs, endMs: item.endMs, audioObjectKey, ...(item.roleReview ? { roleReview: item.roleReview } : {}), ...(item.transcriptComparison ? { transcriptComparison: item.transcriptComparison } : {}), ...(item.audioSource ? { audioSource: item.audioSource } : {}) }));
         if (latest.session.status === 'completed') liveInterviewVoices.forget(liveSessionPath.sessionId);

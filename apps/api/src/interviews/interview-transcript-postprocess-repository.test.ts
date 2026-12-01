@@ -37,6 +37,19 @@ function fixture(overrides: { currentFingerprint?: string; pointer?: string | nu
 }
 
 describe('transcript postprocess transactional publication', () => {
+  for (const code of ['AI_CHANNEL_BUSY', 'BILLING_CONCURRENCY_LIMIT', 'BILLING_AUDIO_BUSY']) {
+    it('keeps exhausted work queued without spending retries on ' + code, async () => {
+      let sql = '', values: unknown[] = []
+      const repository = new InterviewTranscriptPostprocessRepository({ query: async (text: string, params: unknown[]) => { sql = text; values = params } } as never)
+      await repository.retry({ ...job, attempts: 3 }, Object.assign(new Error('busy'), { code }))
+      assert.match(sql, /status='pending'/)
+      assert.match(sql, /attempts=greatest\(0,attempts-1\)/)
+      assert.match(sql, /interval '5 seconds'/)
+      assert.equal(values[1], job.claim)
+      assert.doesNotMatch(sql, /THEN 'failed'/)
+    })
+  }
+
   it('completes a stopped session after canonical publication in the same transaction', async () => {
     const f = fixture({ paused: true, insertId: 'canonical-version' })
     assert.equal(await f.repository.publish(job, rawSnapshotFingerprint([], [], 1000), emptyVersion), 'published')

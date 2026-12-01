@@ -4,6 +4,7 @@ import { EnterpriseAiError } from './errors.js'
 export { EnterpriseAiError } from './errors.js'
 export { bindBillingEnv, BillingStore, BILLING_OPERATIONS, BILLING_RESOURCES, validateBillingPolicy, validateBillingEntitlements, meterAiOperation, createBillingFetch, coveredMilliseconds, meterInterviewAudio, meterOcrOperation } from './billing.js'
 export { isExecutionBusy, readExecutionStatus } from './execution.js'
+export { withAiExecutionPermit } from './billing.js'
 
 export const SELF_SERVICE_AI_BASE_URL = 'https://ai.longdaoec.com'
 const selfServiceTimeoutMs = '120000'

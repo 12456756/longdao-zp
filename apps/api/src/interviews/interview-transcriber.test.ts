@@ -65,7 +65,7 @@ describe('FunASR-only interview transcription', () => {
         calls.push(String(input))
         if (failure === 'network') throw new TypeError('fetch failed')
         return failure === 'http' ? new Response('', { status: 503 }) : Response.json({ invalid: true })
-      }), (error: unknown) => error instanceof FunAsrError && error.code === (failure === 'payload' ? 'INVALID_RESPONSE' : 'UPSTREAM'))
+      }), (error: unknown) => error instanceof FunAsrError && error.code === (failure === 'payload' ? 'INVALID_RESPONSE' : failure === 'http' ? 'ASR_HTTP_ERROR' : 'UPSTREAM'))
       assert.deepEqual(calls, [primaryUrl])
     }
   })

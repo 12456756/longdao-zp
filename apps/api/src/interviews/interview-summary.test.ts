@@ -508,6 +508,100 @@ describe('summary request resilience and compact classifications', () => {
   })
 })
 
+it('resumes validated checkpoints without repeating successful stages or reusing changed input', async () => {
+  const job = { jobTitle: '人事', requirements: [], skills: [] }
+  const classification = () => ({ turnKinds: 'aall' })
+  const compact = output
+  const values = new Map<string, unknown>()
+  let calls = 0, fail = true
+  const checkpoints = { read: async (key: string) => values.get(key), write: async (key: string, value: unknown) => { values.set(key, value) } }
+  const fetcher: typeof fetch = async (_url, init) => {
+    calls++
+    if (fail && calls === 3) throw new TypeError('connection dropped')
+    const body = JSON.parse(String(init?.body))
+    return reply(String(body.messages[0].content).includes('"turnKinds"') ? classification() : compact())
+  }
+  const generator = createInterviewSummaryGenerator(config, fetcher, undefined, undefined, { checkpoints, maxRequestAttempts: 1 })
+  await assert.rejects(generator.generate(base(), job), /连接中断/)
+  assert.equal(values.size, 2)
+  fail = false
+  const before = calls
+  const report = await generator.generate(base(), job)
+  assert.equal(calls - before, 3)
+  assert.equal(report.overallScore, 75)
+  const completed = calls
+  await generator.generate(base(), job)
+  assert.equal(calls, completed)
+  await generator.generate(base(), { ...job, jobTitle: '变更后的岗位' })
+  assert.equal(calls - completed, 5)
+})
+
+it('reduces 120-turn classification from twenty calls to ten while retaining every turn', async () => {
+  const rows = Array.from({ length: 120 }, (_, i) => segment('turn-' + i, 'candidate', '完整发言' + i, i * 10000))
+  const source = createUnscoredSummary(rows)
+  let calls = 0
+  const result = await createInterviewSummaryGenerator(config, async (_url, init) => {
+    calls++
+    const body = JSON.parse(String(init?.body))
+    const input = JSON.parse(body.messages[1].content)
+    return reply(String(body.messages[0].content).includes('"turnKinds"')
+      ? { turnKinds: 'u'.repeat(input.transcript.length) }
+      : { summary: '候选人相关项目经历需要结合原始材料进一步核实。', dimensions: [], strengths: [], concerns: [], unassessed: [], recommendation: null })
+  }, undefined, undefined, { classificationBatchSize: 12 }).generate(source, { jobTitle: '人事', requirements: [], skills: [] })
+  assert.equal(calls, 14)
+  assert.equal(result.transcript.length, 120)
+})
+
+it('preclassifies only stable blocks and reuses them only for identical final evidence', async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => segment('stable-' + i, i % 2 ? 'candidate' : 'interviewer', '完整发言记录' + i, i * 10000))
+  const source = createUnscoredSummary(rows)
+  const context = { jobTitle: '招聘', requirements: [], skills: [] }
+  const values = new Map<string, unknown>()
+  const classificationCache = { read: async (key: string) => values.get(key), write: async (key: string, value: unknown) => { values.set(key, value) } }
+  let classificationCalls = 0, finalCalls = 0
+  const fetcher: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    const input = JSON.parse(body.messages[1].content)
+    if (String(body.messages[0].content).includes('"turnKinds"')) {
+      classificationCalls++
+      return reply({ turnKinds: 'u'.repeat(input.transcript.length) })
+    }
+    finalCalls++
+    return reply({ summary: '本场已保存完整转写记录，尚需核实岗位能力证据。', dimensions: [], strengths: [], concerns: [], unassessed: [], recommendation: null })
+  }
+  const pre = createInterviewSummaryGenerator(config, fetcher, undefined, undefined, { classificationOnly: true, classificationBatchSize: 12, classificationCache })
+  assert.equal((await pre.generate(source, context)).overallScore, null)
+  assert.equal(classificationCalls, 1); assert.equal(finalCalls, 0)
+  await pre.generate(source, context)
+  assert.equal(classificationCalls, 2)
+  await pre.generate(source, context)
+  assert.equal(classificationCalls, 2) // trailing mutable block is not sent
+  const final = createInterviewSummaryGenerator(config, fetcher, undefined, undefined, { classificationBatchSize: 12, classificationCache })
+  await final.generate(source, context)
+  assert.equal(classificationCalls, 3); assert.equal(finalCalls, 4)
+  await final.generate(createUnscoredSummary([...rows, segment('new-tail', 'candidate', '新的发言内容', 300000)]), context)
+  assert.equal(classificationCalls, 4) // append does not invalidate the stable prefix
+  const changed = rows.map((r, i) => i === 1 ? { ...r, role: 'unknown' as const, text: '已校正文本' } : r)
+  await final.generate(createUnscoredSummary(changed), context)
+  assert.equal(classificationCalls, 5) // only corrected block invalidates
+  await final.generate(source, { ...context, jobTitle: '新岗位' })
+  assert.equal(classificationCalls, 8)
+  values.forEach((_v, k) => values.set(k, { turnKinds: 'invalid' }))
+  await final.generate(source, context)
+  assert.equal(classificationCalls, 11) // invalid cache is never trusted
+})
+
+it('stops before model dispatch when its worker lease has been cancelled', async () => {
+  const job = { jobTitle: '人事', requirements: [], skills: [] }
+  const compact = output
+  const controller = new AbortController()
+  controller.abort(Object.assign(new Error('lease lost'), { code: 'SUMMARY_LEASE_LOST' }))
+  let calls = 0
+  await assert.rejects(createInterviewSummaryGenerator(config, async () => { calls++; return reply(compact()) }, undefined, undefined,
+    { signal: controller.signal }).generate(base(), job), { code: 'SUMMARY_LEASE_LOST' })
+  assert.equal(calls, 0)
+})
+
 describe('summary background processing', () => {
   function fixture(rows = segments(), fetcher: typeof fetch = async (_url, init) => {
     const request = JSON.parse(String(init?.body))
@@ -524,8 +618,55 @@ describe('summary background processing', () => {
     const service = new InterviewSummaryService(repository, { get: async () => { if (failRead) throw new Error('读取转写暂时失败'); return { session: {} as never, segments: rows, transcriptWarnings, transcriptRoleReviewRequired } } },
       { getApplicationJobContext: async () => ({ candidateName: '测试候选人', jobTitle: '人事', requirements: [], skills: [] }) },
       async appId => { assert.equal(appId, 'app'); resolved++; return { OPENAI_BASE_URL: config.baseUrl, OPENAI_API_KEY: config.apiKey, OPENAI_MODEL: config.model } }, fetcher)
-    return { service, saved, get resolved() { return resolved } }
+    return { service, repository, saved, get resolved() { return resolved } }
   }
+  it('defers a busy model without recording a terminal failure', async () => {
+    const f = fixture(segments(), async () => { throw Object.assign(new Error('busy'), { code: 'AI_CHANNEL_BUSY' }) })
+    let deferred = 0
+    Object.assign(f.repository, { defer: async () => { deferred++ }, retry: async () => { throw new Error('busy must not spend a retry') } })
+    await f.service.processPending()
+    assert.equal(deferred, 1); assert.equal(f.saved.length, 0)
+  })
+  it('aborts in-flight inference and does not save after losing its heartbeat claim', async context => {
+    context.mock.timers.enable({ apis: ['setInterval'] })
+    let entered!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const f = fixture(segments(), async (_url, init) => {
+      entered()
+      return await new Promise<Response>((_resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
+      })
+    })
+    let pulses = 0
+    Object.assign(f.repository, { heartbeat: async () => { pulses++; return false } })
+    const work = f.service.processPending()
+    await started
+    context.mock.timers.tick(15000)
+    await work
+    assert.equal(pulses, 1); assert.equal(f.saved.length, 0)
+    context.mock.timers.tick(30000)
+    assert.equal(pulses, 1)
+  })
+  it('schedules a network retry once instead of nesting four request retries', async () => {
+    let calls = 0, retries = 0
+    const f = fixture(segments(), async () => { calls++; throw new TypeError('fetch failed') })
+    Object.assign(f.repository, { retry: async () => { retries++; return true } })
+    await f.service.processPending()
+    assert.equal(calls, 1); assert.equal(retries, 1); assert.equal(f.saved.length, 0)
+  })
+  it('does not retry invalid credentials', async () => {
+    let retries = 0
+    const f = fixture(segments(), async () => new Response('unauthorized', { status: 401 }))
+    Object.assign(f.repository, { retry: async () => { retries++; return true } })
+    await f.service.processPending()
+    assert.equal(retries, 0); assert.equal(f.saved.length, 1)
+  })
+  it('records a terminal failure when the persisted retry budget is exhausted', async () => {
+    const f = fixture(segments(), async () => { throw new TypeError('fetch failed') })
+    Object.assign(f.repository, { retry: async () => false })
+    await f.service.processPending()
+    assert.equal(f.saved.length, 1); assert.ok(f.saved[0]!.error)
+  })
   it('uses the application-specific model and saves a complete report', async () => {
     const f = fixture(); assert.equal(await f.service.processPending(), true)
     assert.equal(f.resolved, 1); assert.equal(f.saved[0]!.report.overallScore, 75); assert.equal(f.saved[0]!.error, null)
@@ -571,7 +712,7 @@ describe('summary background processing', () => {
     let duration = 0, calls = 0
     const f = fixture(rows, async (_url, init) => {
       calls++
-      duration = Math.round(((init!.signal as AbortSignal & { testTimeout?: number }).testTimeout ?? 0))
+      assert.ok(init?.signal)
       const body = JSON.parse(String(init?.body))
       const source = JSON.parse(body.messages[1].content)
       if (String(body.messages[0].content).includes('"turnKinds"')) {
@@ -581,7 +722,7 @@ describe('summary background processing', () => {
     })
     // Inspect the deadline without waiting for an actual five-minute abort.
     const timeout = AbortSignal.timeout
-    AbortSignal.timeout = ms => Object.assign(timeout(ms), { testTimeout: ms })
+    AbortSignal.timeout = ms => { duration = ms; return timeout(ms) }
     try { await f.service.processPending() } finally { AbortSignal.timeout = timeout }
     assert.equal(duration, 300000); assert.equal(calls, 24); assert.equal(f.saved[0]!.report.transcript.length, 120)
   })

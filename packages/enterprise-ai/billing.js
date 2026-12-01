@@ -72,7 +72,12 @@ export class BillingStore {
       if (previous) {
         if (previous.fingerprint !== fingerprint) throw failure('BILLING_KEY_CONFLICT', '同一任务标识不能用于不同内容')
         if (previous.state === 'settled' && previous.result !== null) return { replayed: true, result: previous.result }
-        if (previous.state !== 'released') throw failure('BILLING_TASK_EXISTS', '任务正在处理或待核对，请勿重复发起；失败重试请使用新的操作标识')
+        // Only explicitly opted-in, zero-unit read-only analysis may repeat an uncertain remote call.
+        // Keep the uncertain audit row; never replay a reserved task or a paid operation.
+        const recoverable = input.retryUncertainAnalysis === true && ['interview_summary', 'transcript_processing'].includes(input.operation)
+          && previous.state === 'uncertain' && Number(previous.units) === 0 && previous.finished_at != null
+          && Number(previous.attempt) < 3
+        if (previous.state !== 'released' && !recoverable) throw failure('BILLING_TASK_EXISTS', '任务正在处理或待核对，请勿重复发起；失败重试请使用新的操作标识')
       }
       let policy = await this.policy(db)
       if (input.audio) {
@@ -177,10 +182,17 @@ async function executeMetered(env, context, input, action, channel) {
   const policy = await store.policy()
   return withExecutionPermit(context.pool, context.organizationId, channel, env, policy.config.limits.maxConcurrent, execute)
 }
-export async function meterAiOperation(env, operation, key, input, action, amount = 1, channel = 'interactive') {
+export async function meterAiOperation(env, operation, key, input, action, amount = 1, channel = 'interactive', options = {}) {
   const context = contexts.get(env)
   if (!context) return action()
-  return executeMetered(env, context, { organizationId: context.organizationId, operation, key, fingerprint: input, amount }, action, channel)
+  return executeMetered(env, context, { organizationId: context.organizationId, operation, key, fingerprint: input, amount, retryUncertainAnalysis: options.retryUncertainAnalysis === true }, action, channel)
+}
+// Internal stages share admission limits without charging another business operation.
+export async function withAiExecutionPermit(env, channel, action) {
+  const context = contexts.get(env)
+  if (!context || (env.AI_CHANNEL_ISOLATION ?? process.env.AI_CHANNEL_ISOLATION) === 'off') return action()
+  const policy = await new BillingStore(context.pool).policy()
+  return withExecutionPermit(context.pool, context.organizationId, channel, env, policy.config.limits.maxConcurrent, action)
 }
 export function createBillingFetch(env, fetchImpl = runtimeFetch) {
   const context = contexts.get(env)

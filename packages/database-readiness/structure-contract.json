@@ -577,6 +577,31 @@
       "version": "0115",
       "name": "0115_summary_versions_company_ownership.sql",
       "sha256": "1ce7510324929e070aa98fd10a0b35536ab14c9a54ac603e7853a1de04bab2ff"
+    },
+    {
+      "version": "0116",
+      "name": "0116_interview_summary_recovery.sql",
+      "sha256": "24b0b0105e8e2b24d3cd2c05aa4c5344e3cf73d423e2250a9f12124cd8011112"
+    },
+    {
+      "version": "0117",
+      "name": "0117_interview_summary_optimization.sql",
+      "sha256": "7c8cf319e0d3da28be40ea73905be04d62b00fe38a16a5395ebd635cd86d2b35"
+    },
+    {
+      "version": "0118",
+      "name": "0118_interview_summary_stage_diagnostics.sql",
+      "sha256": "e2b423012d30c86215dcdbd4fb7dc92a653054a1f00f0c7933754991dbdb6215"
+    },
+    {
+      "version": "0119",
+      "name": "0119_interview_role_review_queue.sql",
+      "sha256": "1a595fd99f1c851f46227046a972bc139ac3044ee9048c7fc4fd69e526c83253"
+    },
+    {
+      "version": "0120",
+      "name": "0120_interview_role_review_observability.sql",
+      "sha256": "1dafbee973acaabe2372541530c6e49c3061ada8a5b354398bda76c0c9b7bad3"
     }
   ],
   "public": [
@@ -708,6 +733,24 @@
     },
     {
       "kind": "function",
+      "name": "enqueue_interview_role_review()",
+      "detail": {
+        "kind": "f",
+        "binary": null,
+        "source": "\nDECLARE target_id uuid;\nBEGIN\n IF current_setting('app.semantic_role_publish',true)='on' THEN RETURN NULL; END IF;\n IF TG_TABLE_NAME='interview_live_sessions' THEN\n  IF NEW.corrected_transcript_version_id IS NOT DISTINCT FROM OLD.corrected_transcript_version_id THEN RETURN NULL; END IF;\n  target_id:=NEW.id;\n ELSE\n  IF TG_OP='UPDATE' AND ROW(NEW.text,NEW.speaker_id,NEW.start_ms,NEW.end_ms,NEW.audio_source,NEW.speaker_confirmed)\n    IS NOT DISTINCT FROM ROW(OLD.text,OLD.speaker_id,OLD.start_ms,OLD.end_ms,OLD.audio_source,OLD.speaker_confirmed)\n    AND NOT (NEW.speaker_confirmed AND NEW.role IS DISTINCT FROM OLD.role) THEN RETURN NULL; END IF;\n  IF TG_OP='DELETE' THEN target_id:=OLD.session_id; ELSE target_id:=NEW.session_id; END IF;\n END IF;\n EXECUTE format('INSERT INTO %I.interview_role_review_jobs(session_id) VALUES($1)\n  ON CONFLICT(session_id) DO UPDATE SET status=CASE WHEN interview_role_review_jobs.status=''processing'' THEN ''processing'' ELSE ''pending'' END,\n   generation=interview_role_review_jobs.generation+1,\n   available_at=now()+interval ''1 second'',updated_at=now()',TG_TABLE_SCHEMA) USING target_id;\n RETURN NULL;\nEND;\n",
+        "strict": false,
+        "returns": "trigger",
+        "defaults": null,
+        "language": "plpgsql",
+        "parallel": "u",
+        "leakproof": false,
+        "volatility": "v",
+        "configuration": null,
+        "security_definer": false
+      }
+    },
+    {
+      "kind": "function",
       "name": "guard_company_legacy_snapshot()",
       "detail": {
         "kind": "f",
@@ -804,7 +847,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": "\r\nDECLARE\r\n  business_tables constant text[] := ARRAY[\r\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\r\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\r\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\r\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\r\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\r\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\r\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\r\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\r\n    'interview_summary_versions', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\r\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\r\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\r\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\r\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\r\n    'workflow_events'\r\n  ];\r\n  target_table text;\r\n  schema_name text;\r\n  current_status text;\r\n  organization_status text;\r\n  expected_count bigint;\r\n  copied_count bigint;\r\n  constraint_row record;\r\n  trigger_row record;\r\n  source_expression text;\r\n  previous_search_path text := current_setting('search_path');\r\nBEGIN\r\n  SELECT status INTO organization_status\r\n    FROM public.organizations\r\n   WHERE id = p_organization_id;\r\n\r\n  IF NOT FOUND THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_NOT_FOUND';\r\n  END IF;\r\n\r\n  schema_name := public.organization_schema_name(p_organization_id);\r\n  PERFORM pg_advisory_xact_lock(hashtext('organization-schema:' || p_organization_id::text));\r\n\r\n  SELECT status INTO current_status\r\n    FROM public.organization_schemas\r\n   WHERE organization_id = p_organization_id\r\n   FOR UPDATE;\r\n\r\n  IF current_status = 'ready' AND organization_status <> 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  IF current_status = 'disabled' AND organization_status = 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  INSERT INTO public.organization_schemas (organization_id, schema_name, status)\r\n  VALUES (p_organization_id, schema_name, 'initializing')\r\n  ON CONFLICT (organization_id) DO UPDATE\r\n    SET schema_name = EXCLUDED.schema_name,\r\n        status = 'initializing',\r\n        error_message = NULL,\r\n        updated_at = now();\r\n\r\n  -- 重试失败或结构不完整的初始化时，只允许删除确定性企业 Schema。\r\n  IF NOT schema_name ~ '^company_[0-9a-f]{32}$' THEN\r\n    RAISE EXCEPTION 'INVALID_ORGANIZATION_SCHEMA_NAME';\r\n  END IF;\r\n  IF to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_SCHEMA_ALREADY_EXISTS: %', schema_name;\r\n  END IF;\r\n  EXECUTE format('CREATE SCHEMA %I', schema_name);\r\n\r\n  FOREACH target_table IN ARRAY business_tables LOOP\r\n    EXECUTE format(\r\n      'CREATE TABLE %I.%I (LIKE public.%I INCLUDING ALL)',\r\n      schema_name, target_table, target_table\r\n    );\r\n\r\n    CASE target_table\r\n      WHEN 'external_entity_mappings', 'external_event_receipts' THEN\r\n        -- 这两张表没有可靠的企业外键，历史公共数据无法判定归属，新企业从空表开始。\r\n        source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE false';\r\n      WHEN 'ai_resume_scoring_skill_jobs' THEN\r\n        source_expression := 'SELECT s.* FROM public.ai_resume_scoring_skill_jobs s '\r\n          || 'JOIN public.jobs j ON j.id = s.job_id WHERE j.organization_id = $1';\r\n      WHEN 'department_approval_policies' THEN\r\n        source_expression := 'SELECT p.* FROM public.department_approval_policies p '\r\n          || 'JOIN public.departments d ON d.id = p.department_id WHERE d.organization_id = $1';\r\n      WHEN 'interview_audio_recordings' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_recordings a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_audio_transcription_jobs' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_transcription_jobs a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_question_preparations' THEN\r\n        source_expression := 'SELECT p.* FROM public.interview_question_preparations p '\r\n          || 'JOIN public.interviews i ON i.id = p.interview_id WHERE i.organization_id = $1';\r\n      WHEN 'interview_transcript_versions' THEN\r\n        source_expression := 'SELECT v.* FROM public.interview_transcript_versions v '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = v.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_transcript_postprocess_jobs' THEN\r\n        source_expression := 'SELECT j.* FROM public.interview_transcript_postprocess_jobs j '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = j.session_id WHERE s.organization_id = $1';\r\n      ELSE\r\n        IF EXISTS (\r\n          SELECT 1 FROM pg_attribute\r\n           WHERE attrelid = format('public.%I', target_table)::regclass\r\n             AND attname = 'organization_id'\r\n             AND NOT attisdropped\r\n        ) THEN\r\n          source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE organization_id = $1';\r\n        ELSE\r\n          RAISE EXCEPTION 'BUSINESS_TABLE_OWNERSHIP_UNKNOWN: %', target_table;\r\n        END IF;\r\n    END CASE;\r\n\r\n    EXECUTE format(\r\n      'INSERT INTO %I.%I OVERRIDING SYSTEM VALUE %s',\r\n      schema_name, target_table, source_expression\r\n    ) USING p_organization_id;\r\n    GET DIAGNOSTICS copied_count = ROW_COUNT;\r\n    EXECUTE format('SELECT count(*) FROM %I.%I', schema_name, target_table)\r\n      INTO expected_count;\r\n    IF copied_count <> expected_count THEN\r\n      RAISE EXCEPTION 'ORGANIZATION_SCHEMA_COPY_COUNT_MISMATCH: % (% <> %)',\r\n        target_table, copied_count, expected_count;\r\n    END IF;\r\n\r\n    IF EXISTS (\r\n      SELECT 1 FROM pg_attribute\r\n       WHERE attrelid = format('public.%I', target_table)::regclass\r\n         AND attname = 'organization_id'\r\n         AND NOT attisdropped\r\n    ) THEN\r\n      EXECUTE format(\r\n        'SELECT count(*) FROM %I.%I WHERE organization_id IS DISTINCT FROM $1',\r\n        schema_name, target_table\r\n      ) INTO expected_count USING p_organization_id;\r\n      IF expected_count <> 0 THEN\r\n        RAISE EXCEPTION 'ORGANIZATION_SCHEMA_TENANT_MISMATCH: %', target_table;\r\n      END IF;\r\n      EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN organization_id SET DEFAULT %L::uuid',\r\n        schema_name,target_table,p_organization_id);\r\n      EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT tenant_ownership_check CHECK (organization_id=%L::uuid)',\r\n        schema_name,target_table,p_organization_id);\r\n    END IF;\r\n  END LOOP;\r\n\r\n  -- 外键定义来自控制面，但业务目标必须解析到企业 Schema，公共控制目标解析到 public。\r\n  PERFORM set_config('search_path', format('%I,public', schema_name), true);\r\n  FOR constraint_row IN\r\n    SELECT source_table.relname AS source_table,\r\n           target_table.relname AS target_table,\r\n           con.conname,\r\n           CASE WHEN target_namespace.nspname = 'public'\r\n                  AND target_table.relname = ANY (business_tables)\r\n                THEN replace(\r\n                  pg_get_constraintdef(con.oid),\r\n                  format('REFERENCES public.%I', target_table.relname),\r\n                  format('REFERENCES %I', target_table.relname)\r\n                )\r\n                ELSE pg_get_constraintdef(con.oid)\r\n           END AS definition\r\n      FROM pg_constraint con\r\n      JOIN pg_class source_table ON source_table.oid = con.conrelid\r\n      JOIN pg_namespace source_namespace ON source_namespace.oid = source_table.relnamespace\r\n      JOIN pg_class target_table ON target_table.oid = con.confrelid\r\n      JOIN pg_namespace target_namespace ON target_namespace.oid = target_table.relnamespace\r\n     WHERE con.contype = 'f'\r\n       AND source_namespace.nspname = 'public'\r\n       AND source_table.relname = ANY (business_tables)\r\n     ORDER BY source_table.relname, con.conname\r\n  LOOP\r\n    EXECUTE format(\r\n      'ALTER TABLE %I.%I ADD CONSTRAINT %I %s',\r\n      schema_name, constraint_row.source_table, constraint_row.conname, constraint_row.definition\r\n    );\r\n  END LOOP;\r\n\r\n  -- LIKE INCLUDING ALL 不复制用户触发器；公共函数仍通过 public 搜索路径解析。\r\n  FOR trigger_row IN\r\n    SELECT table_class.relname AS table_name,\r\n           replace(\r\n             pg_get_triggerdef(trigger.oid, true),\r\n             ' ON public.' || quote_ident(table_class.relname),\r\n             ' ON ' || quote_ident(table_class.relname)\r\n           ) AS definition\r\n      FROM pg_trigger trigger\r\n      JOIN pg_class table_class ON table_class.oid = trigger.tgrelid\r\n      JOIN pg_namespace table_namespace ON table_namespace.oid = table_class.relnamespace\r\n     WHERE NOT trigger.tgisinternal\r\n       AND table_namespace.nspname = 'public'\r\n       AND table_class.relname = ANY (business_tables)\r\n     ORDER BY table_class.relname, trigger.tgname\r\n  LOOP\r\n    EXECUTE trigger_row.definition;\r\n  END LOOP;\r\n\r\n  PERFORM set_config('search_path', previous_search_path, true);\r\n\r\n  UPDATE public.organization_schemas\r\n     SET status = CASE WHEN organization_status = 'archived' THEN 'disabled' ELSE 'ready' END,\r\n         error_message = NULL,\r\n         initialized_at = now(),\r\n         updated_at = now()\r\n   WHERE organization_id = p_organization_id;\r\n\r\n  RETURN schema_name;\r\nEXCEPTION WHEN OTHERS THEN\r\n  -- 调用方可把失败状态记录到独立事务；表、注册和 DDL 本身必须整体回滚。\r\n  RAISE;\r\nEND;\r\n",
+        "source": "\r\nDECLARE\r\n  business_tables constant text[] := ARRAY[\r\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\r\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\r\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\r\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\r\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\r\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\r\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\r\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\r\n    'interview_summary_versions', 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\r\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\r\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\r\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\r\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\r\n    'workflow_events'\r\n  ];\r\n  target_table text;\r\n  schema_name text;\r\n  current_status text;\r\n  organization_status text;\r\n  expected_count bigint;\r\n  copied_count bigint;\r\n  constraint_row record;\r\n  trigger_row record;\r\n  source_expression text;\r\n  previous_search_path text := current_setting('search_path');\r\nBEGIN\r\n  SELECT status INTO organization_status\r\n    FROM public.organizations\r\n   WHERE id = p_organization_id;\r\n\r\n  IF NOT FOUND THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_NOT_FOUND';\r\n  END IF;\r\n\r\n  schema_name := public.organization_schema_name(p_organization_id);\r\n  PERFORM pg_advisory_xact_lock(hashtext('organization-schema:' || p_organization_id::text));\r\n\r\n  SELECT status INTO current_status\r\n    FROM public.organization_schemas\r\n   WHERE organization_id = p_organization_id\r\n   FOR UPDATE;\r\n\r\n  IF current_status = 'ready' AND organization_status <> 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  IF current_status = 'disabled' AND organization_status = 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  INSERT INTO public.organization_schemas (organization_id, schema_name, status)\r\n  VALUES (p_organization_id, schema_name, 'initializing')\r\n  ON CONFLICT (organization_id) DO UPDATE\r\n    SET schema_name = EXCLUDED.schema_name,\r\n        status = 'initializing',\r\n        error_message = NULL,\r\n        updated_at = now();\r\n\r\n  -- 重试失败或结构不完整的初始化时，只允许删除确定性企业 Schema。\r\n  IF NOT schema_name ~ '^company_[0-9a-f]{32}$' THEN\r\n    RAISE EXCEPTION 'INVALID_ORGANIZATION_SCHEMA_NAME';\r\n  END IF;\r\n  IF to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_SCHEMA_ALREADY_EXISTS: %', schema_name;\r\n  END IF;\r\n  EXECUTE format('CREATE SCHEMA %I', schema_name);\r\n\r\n  FOREACH target_table IN ARRAY business_tables LOOP\r\n    EXECUTE format(\r\n      'CREATE TABLE %I.%I (LIKE public.%I INCLUDING ALL)',\r\n      schema_name, target_table, target_table\r\n    );\r\n\r\n    CASE target_table\r\n      WHEN 'external_entity_mappings', 'external_event_receipts' THEN\r\n        -- 这两张表没有可靠的企业外键，历史公共数据无法判定归属，新企业从空表开始。\r\n        source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE false';\r\n      WHEN 'ai_resume_scoring_skill_jobs' THEN\r\n        source_expression := 'SELECT s.* FROM public.ai_resume_scoring_skill_jobs s '\r\n          || 'JOIN public.jobs j ON j.id = s.job_id WHERE j.organization_id = $1';\r\n      WHEN 'department_approval_policies' THEN\r\n        source_expression := 'SELECT p.* FROM public.department_approval_policies p '\r\n          || 'JOIN public.departments d ON d.id = p.department_id WHERE d.organization_id = $1';\r\n      WHEN 'interview_audio_recordings' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_recordings a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_audio_transcription_jobs' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_transcription_jobs a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_question_preparations' THEN\r\n        source_expression := 'SELECT p.* FROM public.interview_question_preparations p '\r\n          || 'JOIN public.interviews i ON i.id = p.interview_id WHERE i.organization_id = $1';\r\n      WHEN 'interview_transcript_versions' THEN\r\n        source_expression := 'SELECT v.* FROM public.interview_transcript_versions v '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = v.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches' THEN\n    source_expression := format('SELECT q.* FROM public.%I q JOIN public.interview_live_sessions s ON s.id=q.session_id WHERE s.organization_id=$1',target_table);\n   WHEN 'interview_transcript_postprocess_jobs' THEN\r\n        source_expression := 'SELECT j.* FROM public.interview_transcript_postprocess_jobs j '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = j.session_id WHERE s.organization_id = $1';\r\n      ELSE\r\n        IF EXISTS (\r\n          SELECT 1 FROM pg_attribute\r\n           WHERE attrelid = format('public.%I', target_table)::regclass\r\n             AND attname = 'organization_id'\r\n             AND NOT attisdropped\r\n        ) THEN\r\n          source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE organization_id = $1';\r\n        ELSE\r\n          RAISE EXCEPTION 'BUSINESS_TABLE_OWNERSHIP_UNKNOWN: %', target_table;\r\n        END IF;\r\n    END CASE;\r\n\r\n    EXECUTE format(\r\n      'INSERT INTO %I.%I OVERRIDING SYSTEM VALUE %s',\r\n      schema_name, target_table, source_expression\r\n    ) USING p_organization_id;\r\n    GET DIAGNOSTICS copied_count = ROW_COUNT;\r\n    EXECUTE format('SELECT count(*) FROM %I.%I', schema_name, target_table)\r\n      INTO expected_count;\r\n    IF copied_count <> expected_count THEN\r\n      RAISE EXCEPTION 'ORGANIZATION_SCHEMA_COPY_COUNT_MISMATCH: % (% <> %)',\r\n        target_table, copied_count, expected_count;\r\n    END IF;\r\n\r\n    IF EXISTS (\r\n      SELECT 1 FROM pg_attribute\r\n       WHERE attrelid = format('public.%I', target_table)::regclass\r\n         AND attname = 'organization_id'\r\n         AND NOT attisdropped\r\n    ) THEN\r\n      EXECUTE format(\r\n        'SELECT count(*) FROM %I.%I WHERE organization_id IS DISTINCT FROM $1',\r\n        schema_name, target_table\r\n      ) INTO expected_count USING p_organization_id;\r\n      IF expected_count <> 0 THEN\r\n        RAISE EXCEPTION 'ORGANIZATION_SCHEMA_TENANT_MISMATCH: %', target_table;\r\n      END IF;\r\n      EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN organization_id SET DEFAULT %L::uuid',\r\n        schema_name,target_table,p_organization_id);\r\n      EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT tenant_ownership_check CHECK (organization_id=%L::uuid)',\r\n        schema_name,target_table,p_organization_id);\r\n    END IF;\r\n  END LOOP;\r\n\r\n  -- 外键定义来自控制面，但业务目标必须解析到企业 Schema，公共控制目标解析到 public。\r\n  PERFORM set_config('search_path', format('%I,public', schema_name), true);\r\n  FOR constraint_row IN\r\n    SELECT source_table.relname AS source_table,\r\n           target_table.relname AS target_table,\r\n           con.conname,\r\n           CASE WHEN target_namespace.nspname = 'public'\r\n                  AND target_table.relname = ANY (business_tables)\r\n                THEN replace(\r\n                  pg_get_constraintdef(con.oid),\r\n                  format('REFERENCES public.%I', target_table.relname),\r\n                  format('REFERENCES %I', target_table.relname)\r\n                )\r\n                ELSE pg_get_constraintdef(con.oid)\r\n           END AS definition\r\n      FROM pg_constraint con\r\n      JOIN pg_class source_table ON source_table.oid = con.conrelid\r\n      JOIN pg_namespace source_namespace ON source_namespace.oid = source_table.relnamespace\r\n      JOIN pg_class target_table ON target_table.oid = con.confrelid\r\n      JOIN pg_namespace target_namespace ON target_namespace.oid = target_table.relnamespace\r\n     WHERE con.contype = 'f'\r\n       AND source_namespace.nspname = 'public'\r\n       AND source_table.relname = ANY (business_tables)\r\n     ORDER BY source_table.relname, con.conname\r\n  LOOP\r\n    EXECUTE format(\r\n      'ALTER TABLE %I.%I ADD CONSTRAINT %I %s',\r\n      schema_name, constraint_row.source_table, constraint_row.conname, constraint_row.definition\r\n    );\r\n  END LOOP;\r\n\r\n  -- LIKE INCLUDING ALL 不复制用户触发器；公共函数仍通过 public 搜索路径解析。\r\n  FOR trigger_row IN\r\n    SELECT table_class.relname AS table_name,\r\n           replace(\r\n             pg_get_triggerdef(trigger.oid, true),\r\n             ' ON public.' || quote_ident(table_class.relname),\r\n             ' ON ' || quote_ident(table_class.relname)\r\n           ) AS definition\r\n      FROM pg_trigger trigger\r\n      JOIN pg_class table_class ON table_class.oid = trigger.tgrelid\r\n      JOIN pg_namespace table_namespace ON table_namespace.oid = table_class.relnamespace\r\n     WHERE NOT trigger.tgisinternal\r\n       AND table_namespace.nspname = 'public'\r\n       AND table_class.relname = ANY (business_tables)\r\n     ORDER BY table_class.relname, trigger.tgname\r\n  LOOP\r\n    EXECUTE trigger_row.definition;\r\n  END LOOP;\r\n\r\n  PERFORM set_config('search_path', previous_search_path, true);\r\n\r\n  UPDATE public.organization_schemas\r\n     SET status = CASE WHEN organization_status = 'archived' THEN 'disabled' ELSE 'ready' END,\r\n         error_message = NULL,\r\n         initialized_at = now(),\r\n         updated_at = now()\r\n   WHERE organization_id = p_organization_id;\r\n\r\n  RETURN schema_name;\r\nEXCEPTION WHEN OTHERS THEN\r\n  -- 调用方可把失败状态记录到独立事务；表、注册和 DDL 本身必须整体回滚。\r\n  RAISE;\r\nEND;\r\n",
         "strict": false,
         "returns": "text",
         "defaults": null,
@@ -930,7 +973,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": " SELECT ARRAY[\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\n    'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\n    'workflow_events'\n  ] ",
+        "source": " SELECT ARRAY[\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\n    'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\n    'workflow_events'\n  ] ",
         "strict": false,
         "returns": "text[]",
         "defaults": null,
@@ -1072,11 +1115,65 @@
     },
     {
       "kind": "function",
+      "name": "reset_interview_summary_recovery()",
+      "detail": {
+        "kind": "f",
+        "binary": null,
+        "source": "\nBEGIN\n  IF NEW.summary_revision IS DISTINCT FROM OLD.summary_revision\n    OR (NEW.summary_status='pending' AND OLD.summary_status='none') THEN\n    NEW.summary_attempts := 0;\n    NEW.summary_available_at := now();\n    NEW.summary_queued_at := now();\n    NEW.summary_heartbeat_at := NULL;\n    NEW.summary_error_code := NULL;\n    NEW.summary_checkpoints := '{}'::jsonb;\n  END IF;\n  RETURN NEW;\nEND;\n",
+        "strict": false,
+        "returns": "trigger",
+        "defaults": null,
+        "language": "plpgsql",
+        "parallel": "u",
+        "leakproof": false,
+        "volatility": "v",
+        "configuration": null,
+        "security_definer": false
+      }
+    },
+    {
+      "kind": "function",
+      "name": "reset_interview_summary_stages()",
+      "detail": {
+        "kind": "f",
+        "binary": null,
+        "source": "\nBEGIN\n IF NEW.summary_revision IS DISTINCT FROM OLD.summary_revision THEN\n  NEW.summary_stage_state := '{}'::jsonb;\n  NEW.summary_started_at := NULL;\n  NEW.summary_finished_at := NULL;\n END IF;\n IF NEW.summary_status='generating' AND NEW.summary_started_at IS NULL THEN\n  NEW.summary_started_at := clock_timestamp();\n END IF;\n IF NEW.summary_status IN ('ready','failed') AND NEW.summary_status IS DISTINCT FROM OLD.summary_status THEN\n  NEW.summary_finished_at := clock_timestamp();\n END IF;\n RETURN NEW;\nEND;\n",
+        "strict": false,
+        "returns": "trigger",
+        "defaults": null,
+        "language": "plpgsql",
+        "parallel": "u",
+        "leakproof": false,
+        "volatility": "v",
+        "configuration": null,
+        "security_definer": false
+      }
+    },
+    {
+      "kind": "function",
       "name": "set_updated_at()",
       "detail": {
         "kind": "f",
         "binary": null,
         "source": "\r\nBEGIN\r\n  NEW.updated_at = now();\r\n  RETURN NEW;\r\nEND;\r\n",
+        "strict": false,
+        "returns": "trigger",
+        "defaults": null,
+        "language": "plpgsql",
+        "parallel": "u",
+        "leakproof": false,
+        "volatility": "v",
+        "configuration": null,
+        "security_definer": false
+      }
+    },
+    {
+      "kind": "function",
+      "name": "track_interview_role_review_timing()",
+      "detail": {
+        "kind": "f",
+        "binary": null,
+        "source": "\nBEGIN\n IF TG_OP='INSERT' THEN\n  NEW.first_enqueued_at:=clock_timestamp(); NEW.cycle_enqueued_at:=NEW.first_enqueued_at;\n ELSIF NEW.generation IS DISTINCT FROM OLD.generation THEN\n  NEW.first_enqueued_at:=OLD.first_enqueued_at;\n  NEW.cycle_enqueued_at:=clock_timestamp(); NEW.finished_at:=NULL;\n ELSE\n  NEW.first_enqueued_at:=OLD.first_enqueued_at; NEW.cycle_enqueued_at:=OLD.cycle_enqueued_at;\n  NEW.finished_at:=OLD.finished_at;\n END IF;\n IF NEW.status IN ('completed','failed') THEN\n  NEW.finished_at:=coalesce(NEW.finished_at,clock_timestamp());\n ELSE NEW.finished_at:=NULL;\n END IF;\n RETURN NEW;\nEND;\n",
         "strict": false,
         "returns": "trigger",
         "defaults": null,
@@ -9376,6 +9473,11 @@
             "definition": "CREATE TRIGGER company_legacy_snapshot_no_truncate BEFORE TRUNCATE ON public.interview_live_segments FOR EACH STATEMENT EXECUTE FUNCTION guard_company_legacy_snapshot()"
           },
           {
+            "name": "interview_role_review_segments",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER interview_role_review_segments AFTER INSERT OR DELETE OR UPDATE ON public.interview_live_segments FOR EACH ROW EXECUTE FUNCTION enqueue_interview_role_review()"
+          },
+          {
             "name": "interview_transcript_summary_invalidated",
             "enabled": "O",
             "definition": "CREATE TRIGGER interview_transcript_summary_invalidated AFTER INSERT OR DELETE OR UPDATE ON public.interview_live_segments FOR EACH ROW EXECUTE FUNCTION invalidate_interview_summary()"
@@ -9569,6 +9671,33 @@
             "generated": ""
           },
           {
+            "name": "summary_attempts",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_checkpoints",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "summary_claim",
             "type": "uuid",
             "default": null,
@@ -9584,6 +9713,87 @@
             "identity": "",
             "not_null": false,
             "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "summary_error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "summary_finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_heartbeat_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_state",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_priority",
+            "type": "smallint",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_queued_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
             "generated": ""
           },
           {
@@ -9614,11 +9824,29 @@
             "generated": ""
           },
           {
+            "name": "summary_stage_state",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "summary_stale",
             "type": "boolean",
             "default": "false",
             "identity": "",
             "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_started_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
             "collation": null,
             "generated": ""
           },
@@ -9650,6 +9878,26 @@
             "primary": false,
             "exclusion": false,
             "definition": " USING btree (organization_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, ended_at DESC, id DESC) WHERE (ended_at IS NOT NULL)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (summary_available_at, summary_queued_at, id) WHERE (summary_status = 'pending'::text)",
             "nulls_not_distinct": false
           },
           {
@@ -9706,6 +9954,11 @@
             "definition": "CREATE TRIGGER interview_live_sessions_require_scheduled BEFORE INSERT ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION enforce_live_session_scheduled_interview()"
           },
           {
+            "name": "interview_role_review_version",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER interview_role_review_version AFTER UPDATE OF corrected_transcript_version_id ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION enqueue_interview_role_review()"
+          },
+          {
             "name": "interview_transcript_postprocess_on_completion",
             "enabled": "O",
             "definition": "CREATE TRIGGER interview_transcript_postprocess_on_completion AFTER UPDATE OF status, ended_at ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION queue_interview_transcript_postprocess_on_completion()"
@@ -9714,6 +9967,16 @@
             "name": "preserve_interview_summary_version",
             "enabled": "O",
             "definition": "CREATE TRIGGER preserve_interview_summary_version BEFORE UPDATE ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION preserve_interview_summary_version()"
+          },
+          {
+            "name": "reset_interview_summary_recovery",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER reset_interview_summary_recovery BEFORE UPDATE ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION reset_interview_summary_recovery()"
+          },
+          {
+            "name": "reset_interview_summary_stages",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER reset_interview_summary_stages BEFORE UPDATE ON public.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION reset_interview_summary_stages()"
           }
         ],
         "constraints": [
@@ -9730,7 +9993,55 @@
             "deferred": false,
             "validated": true,
             "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_checkpoints) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_preanalysis) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_preanalysis_state) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_stage_state) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
             "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'completed'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((summary_attempts >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((summary_priority = ANY (ARRAY[0, 10])))",
             "no_inherit": false
           },
           {
@@ -10950,6 +11261,689 @@
     },
     {
       "kind": "relation",
+      "name": "interview_role_review_attempts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "attempt",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "batch_key",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "duration_ms",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "generation",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "http_status",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "input_tokens",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "model",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "output_tokens",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "prompt_version",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "retry_after_ms",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "started_at",
+            "type": "timestamp with time zone",
+            "default": "clock_timestamp()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'started'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "target_count",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, claim) WHERE (status = 'started'::text)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, started_at)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((http_status >= 100) AND (http_status <= 599)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((attempt > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((duration_ms >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((error_code = ANY (ARRAY['request'::text, 'response'::text, 'timeout'::text, 'configuration'::text, 'interrupted'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((input_tokens >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((length(model) <= 200))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((output_tokens >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((retry_after_ms >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['started'::text, 'succeeded'::text, 'failed'::text, 'outcome_unknown'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((target_count > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_role_review_batches",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "active",
+            "type": "boolean",
+            "default": "true",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "attempts",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "batch_key",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "duration_ms",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "manual_retries",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "results",
+            "type": "jsonb",
+            "default": "'[]'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'pending'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "target_ids",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, status, available_at) WHERE active",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (session_id, batch_key)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(results) = 'array'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(target_ids) = 'array'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'succeeded'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (session_id, batch_key)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_role_review_jobs",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "confirmed_count",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cycle_enqueued_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "first_enqueued_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "generation",
+            "type": "bigint",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "heartbeat_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "last_manual_retry_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'pending'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "total_count",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (available_at, updated_at) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (session_id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [
+          {
+            "name": "track_interview_role_review_timing",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER track_interview_role_review_timing BEFORE INSERT OR UPDATE ON public.interview_role_review_jobs FOR EACH ROW EXECUTE FUNCTION track_interview_role_review_timing()"
+          }
+        ],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'completed'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (session_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "interview_stage_reviews",
       "detail": {
         "kind": "r",
@@ -11368,6 +12362,193 @@
             "validated": true,
             "deferrable": false,
             "definition": "PRIMARY KEY (organization_id, storage_key)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_summary_recovery_batches",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "audit",
+            "type": "jsonb",
+            "default": "'[]'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_by",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "filters",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "items",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "state",
+            "type": "text",
+            "default": "'preview'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, created_at DESC)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id) WHERE (state = ANY (ARRAY['running'::text, 'paused'::text]))",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((jsonb_typeof(items) = 'array'::text) AND (jsonb_array_length(items) <= 100)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(audit) = 'array'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(filters) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((state = ANY (ARRAY['preview'::text, 'running'::text, 'paused'::text, 'completed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (created_by) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
             "no_inherit": true
           }
         ],
@@ -27830,6 +29011,11 @@
             "definition": "CREATE TRIGGER company_legacy_snapshot_no_truncate BEFORE TRUNCATE ON __company__.interview_live_segments FOR EACH STATEMENT EXECUTE FUNCTION guard_company_legacy_snapshot()"
           },
           {
+            "name": "interview_role_review_segments",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER interview_role_review_segments AFTER INSERT OR DELETE OR UPDATE ON __company__.interview_live_segments FOR EACH ROW EXECUTE FUNCTION enqueue_interview_role_review()"
+          },
+          {
             "name": "interview_transcript_summary_invalidated",
             "enabled": "O",
             "definition": "CREATE TRIGGER interview_transcript_summary_invalidated AFTER INSERT OR DELETE OR UPDATE ON __company__.interview_live_segments FOR EACH ROW EXECUTE FUNCTION invalidate_interview_summary()"
@@ -28031,6 +29217,33 @@
             "generated": ""
           },
           {
+            "name": "summary_attempts",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_checkpoints",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "summary_claim",
             "type": "uuid",
             "default": null,
@@ -28046,6 +29259,87 @@
             "identity": "",
             "not_null": false,
             "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "summary_error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "summary_finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_heartbeat_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_preanalysis_state",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_priority",
+            "type": "smallint",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_queued_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
             "generated": ""
           },
           {
@@ -28076,11 +29370,29 @@
             "generated": ""
           },
           {
+            "name": "summary_stage_state",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "summary_stale",
             "type": "boolean",
             "default": "false",
             "identity": "",
             "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "summary_started_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
             "collation": null,
             "generated": ""
           },
@@ -28112,6 +29424,26 @@
             "primary": false,
             "exclusion": false,
             "definition": " USING btree (organization_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, ended_at DESC, id DESC) WHERE (ended_at IS NOT NULL)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (summary_available_at, summary_queued_at, id) WHERE (summary_status = 'pending'::text)",
             "nulls_not_distinct": false
           },
           {
@@ -28168,6 +29500,11 @@
             "definition": "CREATE TRIGGER interview_live_sessions_require_scheduled BEFORE INSERT ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION enforce_live_session_scheduled_interview()"
           },
           {
+            "name": "interview_role_review_version",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER interview_role_review_version AFTER UPDATE OF corrected_transcript_version_id ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION enqueue_interview_role_review()"
+          },
+          {
             "name": "interview_transcript_postprocess_on_completion",
             "enabled": "O",
             "definition": "CREATE TRIGGER interview_transcript_postprocess_on_completion AFTER UPDATE OF status, ended_at ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION queue_interview_transcript_postprocess_on_completion()"
@@ -28176,6 +29513,16 @@
             "name": "preserve_interview_summary_version",
             "enabled": "O",
             "definition": "CREATE TRIGGER preserve_interview_summary_version BEFORE UPDATE ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION preserve_interview_summary_version()"
+          },
+          {
+            "name": "reset_interview_summary_recovery",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER reset_interview_summary_recovery BEFORE UPDATE ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION reset_interview_summary_recovery()"
+          },
+          {
+            "name": "reset_interview_summary_stages",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER reset_interview_summary_stages BEFORE UPDATE ON __company__.interview_live_sessions FOR EACH ROW EXECUTE FUNCTION reset_interview_summary_stages()"
           }
         ],
         "constraints": [
@@ -28192,6 +29539,38 @@
             "deferred": false,
             "validated": true,
             "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_checkpoints) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_preanalysis) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_preanalysis_state) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(summary_stage_state) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
             "definition": "CHECK ((organization_id = '__organization__'::uuid))",
             "no_inherit": false
           },
@@ -28201,6 +29580,22 @@
             "validated": true,
             "deferrable": false,
             "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'completed'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((summary_attempts >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((summary_priority = ANY (ARRAY[0, 10])))",
             "no_inherit": false
           },
           {
@@ -29352,6 +30747,689 @@
             "validated": true,
             "deferrable": false,
             "definition": "PRIMARY KEY (interview_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_role_review_attempts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "attempt",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "batch_key",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "duration_ms",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "generation",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "http_status",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "input_tokens",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "model",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "output_tokens",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "prompt_version",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "retry_after_ms",
+            "type": "bigint",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "started_at",
+            "type": "timestamp with time zone",
+            "default": "clock_timestamp()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'started'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "target_count",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, claim) WHERE (status = 'started'::text)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, started_at)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((http_status >= 100) AND (http_status <= 599)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((attempt > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((duration_ms >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((error_code = ANY (ARRAY['request'::text, 'response'::text, 'timeout'::text, 'configuration'::text, 'interrupted'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((input_tokens >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((length(model) <= 200))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((output_tokens >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((retry_after_ms >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['started'::text, 'succeeded'::text, 'failed'::text, 'outcome_unknown'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((target_count > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES __company__.interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_role_review_batches",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "active",
+            "type": "boolean",
+            "default": "true",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "attempts",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "batch_key",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "duration_ms",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "error_code",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "manual_retries",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "results",
+            "type": "jsonb",
+            "default": "'[]'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'pending'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "target_ids",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id, status, available_at) WHERE active",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (session_id, batch_key)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(results) = 'array'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(target_ids) = 'array'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'succeeded'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES __company__.interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (session_id, batch_key)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "interview_role_review_jobs",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "available_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "claim",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "confirmed_count",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cycle_enqueued_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "finished_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "first_enqueued_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "generation",
+            "type": "bigint",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "heartbeat_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "last_manual_retry_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'pending'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "total_count",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (available_at, updated_at) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (session_id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [
+          {
+            "name": "track_interview_role_review_timing",
+            "enabled": "O",
+            "definition": "CREATE TRIGGER track_interview_role_review_timing BEFORE INSERT OR UPDATE ON __company__.interview_role_review_jobs FOR EACH ROW EXECUTE FUNCTION track_interview_role_review_timing()"
+          }
+        ],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'completed'::text, 'failed'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (session_id) REFERENCES __company__.interview_live_sessions(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (session_id)",
             "no_inherit": true
           }
         ],

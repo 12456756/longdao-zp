@@ -14,7 +14,8 @@ import { LiveInterviewSessionRepository } from './live-session-repository.js'
 import { scopeSpeakersToChunk, stableRoleSpeakerId, type ConfirmedSpeakerRoles, type SpeakerSegment } from './role-mapper.js'
 import { reconcileTranscript } from './transcript-checkpoint.js'
 import { SessionVoiceprintTracker } from './voiceprint-tracker.js'
-import { createConfiguredLiveSemanticRoleReviewer, type LiveSemanticReviewer } from './live-semantic-role-review.js'
+import { type LiveSemanticReviewer } from './live-semantic-role-review.js'
+import { queueSemanticRoles } from './semantic-role-review.js'
 
 export class LiveAudioTranscriptionService {
   private readonly active = new Set<Promise<boolean>>()
@@ -108,7 +109,7 @@ export function createConfiguredLiveAudioTranscriptionService(providedPool?: Ret
   const rawStorage = createInterviewObjectStorageFromEnv(process.env)
   const storage = createLiveInterviewAudioStorage(managedInterviewAudioStorage(pool, rawStorage))
   return new LiveAudioTranscriptionService(new LiveAudioTranscriptionRepository(pool), new LiveInterviewSessionRepository(pool), storage,
-    undefined, async (audio,contentType) => transcribeInterviewChunk(audio,contentType), createConfiguredLiveSemanticRoleReviewer(pool), async (job,action) => {
+    undefined, async (audio,contentType) => transcribeInterviewChunk(audio,contentType), async (_sessionId, turns) => queueSemanticRoles(turns), async (job,action) => {
       const result=await pool.query('SELECT i.organization_id FROM interview_live_sessions s JOIN interviews i ON i.id=s.interview_id WHERE s.id=$1',[job.sessionId])
       if (!result.rows[0]) throw new Error('面试会话不存在')
       const env=await new EnterpriseAiStore(pool).runtimeEnv(String(result.rows[0].organization_id))

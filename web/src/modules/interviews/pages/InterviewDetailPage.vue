@@ -157,12 +157,18 @@ const completeAiScore = computed(() => {
   const current = summaryView.value
   if (current) {
     if (current.status === 'failed') return '分析失败'
+    if (current.phase === 'queued') return '排队等待评分'
+    if (current.phase === 'retry_wait') return '等待自动重试'
     if (current.status === 'pending' || current.status === 'generating' || ['transcribing', 'role_review'].includes(current.phase ?? '')) return '分析中'
     if (current.stale) return '待重新评分'
     if (current.report?.reviewRequired) return '证据不足'
     const score = current.status === 'ready' && current.report?.version === 'whole-dialogue-v2' ? current.report.overallScore : null
     return score !== null && score !== undefined && Number.isFinite(score) ? score.toFixed(1) : '暂无评分'
   }
+  if (detail.value?.aiScoreStatus === 'failed') return '分析失败'
+  if (detail.value?.aiScoreStatus === 'stale') return '待重新评分'
+  if (detail.value?.aiScoreStatus === 'queued' || detail.value?.aiScoreStatus === 'pending') return '排队等待评分'
+  if (detail.value?.aiScoreStatus === 'retry_wait') return '等待自动重试'
   const score = detail.value?.aiScore
   if (score !== null && score !== undefined && Number.isFinite(score)) return score.toFixed(1)
   return ['pending', 'generating'].includes(detail.value?.aiScoreStatus ?? '') ? '分析中' : '暂无评分'

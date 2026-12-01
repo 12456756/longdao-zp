@@ -64,7 +64,7 @@ export interface BillingPolicy {
 }
 export interface BillingEntitlements { quotas: Record<BillingResource, number>; grantPeriod: 'once' | 'monthly'; rollover: boolean }
 export interface BillingTicket { id?: string; units?: number; version?: string; bypassed?: boolean; replayed?: boolean; result?: unknown }
-export interface BillingInput { organizationId: string; operation: BillingOperation; key: string; amount?: number; fingerprint?: unknown; audio?: {sessionId:string;startMs:number;endMs:number} }
+export interface BillingInput { organizationId: string; operation: BillingOperation; key: string; amount?: number; fingerprint?: unknown; retryUncertainAnalysis?: boolean; audio?: {sessionId:string;startMs:number;endMs:number} }
 export const BILLING_OPERATIONS: BillingOperation[]
 export const BILLING_RESOURCES: BillingResource[]
 export function validateBillingPolicy(value: unknown): BillingPolicy
@@ -79,10 +79,11 @@ export class BillingStore {
   balance(organizationId: string, db?: Queryable): Promise<{ resources: Record<string, unknown>[]; tasks: Record<string, unknown>[]; grants: Record<string, unknown>[] }>
 }
 export type ExecutionChannel = 'interactive' | 'background' | 'audio'
+export function withAiExecutionPermit<T>(env: Record<string, string | undefined>, channel: ExecutionChannel, action: () => Promise<T>): Promise<T>
 export function isExecutionBusy(error: unknown): boolean
 export interface ExecutionStatus { enabled: boolean; text: {active:number;limit:number;reservedInteractive:number}; audio:{active:number;limit:number}; realtime:{active:number;limit:number} }
 export function readExecutionStatus(db:Queryable,organizationId:string,maxConcurrent:number,env?:Record<string,string|undefined>):Promise<ExecutionStatus>
-export function meterAiOperation<T>(env: Record<string, string | undefined>, operation: BillingOperation, key: string, input: unknown, action: () => Promise<T>, amount?: number, channel?: ExecutionChannel): Promise<T>
+export function meterAiOperation<T>(env: Record<string, string | undefined>, operation: BillingOperation, key: string, input: unknown, action: () => Promise<T>, amount?: number, channel?: ExecutionChannel, options?: { retryUncertainAnalysis?: boolean }): Promise<T>
 export function createBillingFetch(env: Record<string, string | undefined>, fetchImpl?: typeof fetch): typeof fetch
 export function meterOcrOperation<T>(env: Record<string, string | undefined>, content: Uint8Array, pages: number[] | undefined, action: () => Promise<T>): Promise<T>
 

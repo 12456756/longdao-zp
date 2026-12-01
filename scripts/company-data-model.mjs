@@ -10,6 +10,9 @@ export const owners = {
   interview_transcript_versions: ['interview_live_sessions', 'session_id', 'id'],
   interview_summary_versions: ['interview_live_sessions', 'session_id', 'id'],
   interview_transcript_postprocess_jobs: ['interview_live_sessions', 'session_id', 'id'],
+  interview_role_review_jobs: ['interview_live_sessions', 'session_id', 'id'],
+  interview_role_review_batches: ['interview_live_sessions', 'session_id', 'id'],
+  interview_role_review_attempts: ['interview_live_sessions', 'session_id', 'id'],
 }
 export const workflowSubjects = { recruitment_request: 'recruitment_requests', job: 'jobs', candidate: 'candidates', application: 'applications', interview: 'interviews', offer: 'offers', onboarding: 'onboarding_records', onboarding_record: 'onboarding_records', resume: 'resumes' }
 export function identifier(value) {
@@ -53,7 +56,18 @@ export async function legacyBaselineMatches(client, organizationId, tables, expe
     if (!expectedEntry) return false
     if (sameSnapshot(compatible[index], expectedEntry)) continue
     const selection = await legacySelection(client, table)
-    const previous = (await client.query("SELECT count(*)::text AS rows,encode(sha256(convert_to(COALESCE(string_agg(digest,'' ORDER BY digest),''),'UTF8')),'hex') AS sha256 FROM (SELECT encode(sha256(convert_to((CASE WHEN to_jsonb(t)->'" + column + "'='false'::jsonb THEN to_jsonb(t)-'" + column + "' ELSE to_jsonb(t) END)::text,'UTF8')),'hex') AS digest FROM (" + selection + ') t) hashes', [organizationId])).rows[0]
+    let projection = 'to_jsonb(t)'
+    const hash = async value => (await client.query("SELECT count(*)::text AS rows,encode(sha256(convert_to(COALESCE(string_agg(digest,'' ORDER BY digest),''),'UTF8')),'hex') AS sha256 FROM (SELECT encode(sha256(convert_to((" + value + ")::text,'UTF8')),'hex') AS digest FROM (" + selection + ') t) hashes', [organizationId])).rows[0]
+    if (table === 'interview_live_sessions') {
+      const installed = (await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='interview_live_sessions' AND column_name='summary_stage_state'")).rowCount > 0
+      if (installed) {
+        // Only untouched migration defaults may disappear from a pre-0116 sealed receipt.
+        projection = "(CASE WHEN to_jsonb(t) ? 'summary_attempts' AND\n to_jsonb(t) @> '{\"summary_attempts\":0,\"summary_heartbeat_at\":null,\"summary_error_code\":null,\"summary_checkpoints\":{},\"summary_priority\":0,\"summary_preanalysis\":{},\"summary_preanalysis_claim\":null,\"summary_started_at\":null,\"summary_finished_at\":null,\"summary_stage_state\":{},\"summary_preanalysis_state\":{}}'::jsonb\n AND t.summary_available_at=(SELECT applied_at FROM public.schema_migrations WHERE version='0116')\n AND t.summary_queued_at=(SELECT applied_at FROM public.schema_migrations WHERE version='0116')\n AND t.summary_preanalysis_available_at=(SELECT applied_at FROM public.schema_migrations WHERE version='0117')\n THEN to_jsonb(t)-ARRAY['summary_attempts','summary_available_at','summary_queued_at','summary_heartbeat_at','summary_error_code','summary_checkpoints','summary_priority','summary_preanalysis','summary_preanalysis_claim','summary_preanalysis_available_at','summary_started_at','summary_finished_at','summary_stage_state','summary_preanalysis_state'] ELSE to_jsonb(t) END)"
+        const recent = { table, ...await hash(projection) }
+        if (sameSnapshot(recent, expectedEntry)) { compatible[index] = recent; continue }
+      }
+    }
+    const previous = await hash("CASE WHEN " + projection + "->'" + column + "'='false'::jsonb THEN " + projection + "-'" + column + "' ELSE " + projection + " END")
     compatible[index] = { table, ...previous }
   }
   return sameSnapshot(compatible, expected)

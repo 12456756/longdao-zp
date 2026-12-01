@@ -28,12 +28,15 @@ import { createConfiguredQuestionSheetService } from './interviews/question-shee
 import { createConfiguredInterviewSummaryService, startInterviewSummaryPoll } from './interviews/interview-summary-service.js'
 import { createConfiguredInterviewTranscriptPostprocessService, startInterviewTranscriptPostprocessPoll } from './interviews/interview-transcript-postprocess-service.js'
 import { createConfiguredLiveAudioTranscriptionService, startLiveAudioTranscriptionPoll } from './interviews/live-audio-transcription.js'
+import { createConfiguredSemanticRoleService, startSemanticRolePoll } from './interviews/semantic-role-service.js'
 import { createResumeUploadAdmission } from './recruiting/upload-admission.js'
 import { analysisQueueDepth } from './recruiting/analysis-capacity.js'
 import { tenantBackgroundService } from './db/tenant-background.js'
 import { ObjectCleanupService } from './recruiting/object-cleanup.js'
 import { createConfiguredPersistentFullAudioTranscription, startPersistentFullAudioPoll } from './interviews/persistent-full-audio.js'
 import { startBackgroundPoll } from './background-poll.js'
+import { InterviewSummaryPreanalysisService } from './interviews/interview-summary-preanalysis.js'
+import { InterviewSummaryRecovery } from './interviews/interview-summary-recovery.js'
 import { createShutdownBudget, runWithRuntimeSignal, type ShutdownBudget } from '@smartrecruit-pro/runtime-lifecycle'
 
 interface AppOptions { paymentService?: PaymentService; poolFactory?: () => Pool; preflight?: (pool: Pool) => Promise<void> }
@@ -185,7 +188,18 @@ function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise<void>
     stoppers.push(startPersistentFullAudioPoll(createConfiguredPersistentFullAudioTranscription(pool)))
   }
   if (enabled('INTERVIEW_TRANSCRIPT_POSTPROCESS_POLL')) stoppers.push(startInterviewTranscriptPostprocessPoll(tenantBackgroundService(createConfiguredInterviewTranscriptPostprocessService(pool), 'processPending', pool)))
+  if (enabled('INTERVIEW_ROLE_REVIEW_POLL')) stoppers.push(startSemanticRolePoll(tenantBackgroundService(createConfiguredSemanticRoleService(pool), 'processPending', pool)))
   if (enabled('INTERVIEW_SUMMARY_POLL')) stoppers.push(startInterviewSummaryPoll(tenantBackgroundService(createConfiguredInterviewSummaryService(pool), 'processPending', pool)))
+  if (enabled('INTERVIEW_SUMMARY_POLL') && enabled('INTERVIEW_SUMMARY_RECOVERY_POLL')) {
+    const recovery = tenantBackgroundService(new InterviewSummaryRecovery(pool), 'processPending', pool)
+    stoppers.push(startBackgroundPoll({ intervalMs: 10000, run: async () => { await recovery.processPending() },
+      onError: () => console.warn('[interview-summary-recovery] poll failed') }))
+  }
+  if (process.env.INTERVIEW_SUMMARY_PREANALYSIS === 'on') {
+    const preanalysis = tenantBackgroundService(new InterviewSummaryPreanalysisService(pool), 'processPending', pool)
+    stoppers.push(startBackgroundPoll({ intervalMs: 15000, run: async () => { await preanalysis.processPending() },
+      onError: () => console.warn('[interview-summary-preanalysis] poll failed') }))
+  }
   const payments = options.paymentService ?? new PaymentService(pool)
   stoppers.push(startBackgroundPoll({ intervalMs: 60_000, immediate: false, run: async () => { await payments.reconcile() },
     onError: () => console.warn('支付核对任务执行失败，已保留待核对状态') }))

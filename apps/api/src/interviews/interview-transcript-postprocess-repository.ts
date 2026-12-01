@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isExecutionBusy } from '@smartrecruit-pro/enterprise-ai'
 import type { Pool, PoolClient } from 'pg'
 import type { InterviewAudioManifestEntry } from './audio-recording-repository.js'
 import type {
@@ -123,6 +124,13 @@ export class InterviewTranscriptPostprocessRepository {
   }
 
   async retry(job: TranscriptPostprocessJob, error: unknown): Promise<void> {
+    if (isExecutionBusy(error)) {
+      await this.pool.query(`UPDATE interview_transcript_postprocess_jobs SET status='pending',claim=NULL,
+        attempts=greatest(0,attempts-1),error='后台通道繁忙，正在排队等待自动继续',
+        available_at=now()+interval '5 seconds',updated_at=now()
+        WHERE session_id=$1::uuid AND claim=$2::uuid AND status='processing'`, [job.sessionId, job.claim])
+      return
+    }
     const delaySeconds = Math.min(300, 5 * 2 ** Math.min(Math.max(0, job.attempts - 1), 6))
     await this.pool.query(`UPDATE interview_transcript_postprocess_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,claim=NULL,
       error=$3,available_at=now()+$4*interval '1 second',updated_at=now()

@@ -12,6 +12,7 @@ describe('live interview session route parser', () => {
   })
 
   it('rejects unknown or nested actions', () => {
+    assert.deepEqual(parseLiveSessionPath('/api/v1/interview-live-sessions/id/role-review-retry'), { sessionId: 'id', action: 'role-review-retry' })
     assert.deepEqual(parseLiveSessionPath('/api/v1/interview-live-sessions/id/roles'), { sessionId: 'id', action: 'roles' })
     assert.equal(parseLiveSessionPath('/api/v1/interview-live-sessions/id/unknown'), undefined)
     assert.equal(parseLiveSessionPath('/api/v1/interview-live-sessions/id/segments/more'), undefined)

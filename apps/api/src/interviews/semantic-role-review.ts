@@ -7,6 +7,9 @@ export interface SemanticRoleReview {
   method: 'semantic_context'
   status: 'inferred' | 'uncertain' | 'mixed'
   failure?: 'configuration' | 'timeout' | 'request' | 'response'
+  executionStatus?: 'pending' | 'running' | 'retry_wait' | 'succeeded' | 'failed'
+  retryable?: boolean
+  retryAfterMs?: number
   confidence: number
   reason: string
   model: string
@@ -23,9 +26,20 @@ export interface SemanticRoleTurn {
   reasons?: string[]
 }
 export interface SemanticReviewOptions {
+  requestAudit?: SemanticRequestAudit
   history?: SemanticRoleTurn[]
   timeoutMs?: number
   heartbeat?: () => Promise<void>
+  context?: { opening: SemanticRoleTurn[]; anchors: SemanticRoleTurn[]; before: SemanticRoleTurn[]; after: SemanticRoleTurn[] }
+}
+export interface SemanticRequestMetrics {
+  status: 'succeeded' | 'failed'; durationMs: number; httpStatus?: number | undefined
+  errorCode?: 'request' | 'response' | 'timeout' | 'configuration' | undefined
+  retryAfterMs?: number | undefined; inputTokens?: number | undefined; outputTokens?: number | undefined
+}
+export interface SemanticRequestAudit {
+  start(input: { model: string; targetCount: number }): Promise<string>
+  finish(id: string, metrics: SemanticRequestMetrics): Promise<void>
 }
 const SYSTEM = [
   '你是面试对话角色复核器，结合连续上下文判断每段属于 interviewer、candidate 或 unknown。',
@@ -61,7 +75,7 @@ function chronological<T extends SemanticRoleTurn>(turns: T[]): T[] {
   return [...new Map(turns.map(turn => [turn.id, turn])).values()]
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id))
 }
-function locked(turn: SemanticRoleTurn): boolean {
+export function semanticRoleLocked(turn: SemanticRoleTurn): boolean {
   return turn.role !== 'unknown' && (turn.speakerConfirmed === true
     || turn.confidence === 1 && (/(?:^|:)single$|^manual_/u.test(turn.speakerId)
       || turn.reasons?.includes('confirmed_speaker_continuity') === true))
@@ -69,6 +83,13 @@ function locked(turn: SemanticRoleTurn): boolean {
 export function semanticRoleResolved(turn: Pick<SemanticRoleTurn, 'role' | 'roleReview' | 'confidence'>): boolean {
   return turn.role !== 'unknown' && turn.confidence >= .85
     && turn.roleReview?.status === 'inferred' && !turn.roleReview.failure && turn.roleReview.confidence >= .85
+}
+const locked = semanticRoleLocked
+
+export function queueSemanticRoles<T extends SemanticRoleTurn>(turns: T[]): Array<T & Pick<SemanticRoleTurn, 'roleReview'>> {
+  return turns.map(turn => locked(turn) ? turn : { ...turn, role: 'unknown', confidence: .35,
+    roleReview: { method: 'semantic_context', status: 'uncertain', confidence: 0, executionStatus: 'pending',
+      reason: '角色待识别', model: '', promptVersion: SEMANTIC_ROLE_PROMPT_VERSION } })
 }
 
 export function semanticRolePending(turn: Pick<SemanticRoleTurn, 'role' | 'roleReview' | 'confidence' | 'speakerConfirmed'>): boolean {
@@ -114,6 +135,10 @@ export class SemanticRoleReviewer {
       }
       let failure: NonNullable<SemanticRoleReview['failure']> = 'request'
       let failureReason = 'AI 角色识别服务连接失败，尚未完成判断'
+      let retryable = true, retryAfterMs: number | undefined
+      const auditId = await options.requestAudit?.start({ model: config.model, targetCount: batch.length })
+      const requestStarted = Date.now()
+      let succeeded = false, httpStatus: number | undefined, inputTokens: number | undefined, outputTokens: number | undefined
       try {
         const response = await createBillingFetch(env, this.fetchImpl)(config.baseUrl.replace(/\/$/u, '') + '/chat/completions', {
           method: 'POST', redirect: 'error',
@@ -123,19 +148,32 @@ export class SemanticRoleReviewer {
             ...(/deepseek/iu.test(config.model) ? { thinking: { type: 'disabled' } } : {}),
             response_format: { type: 'json_object' }, messages: [
               { role: 'system', content: SYSTEM },
-              { role: 'user', content: JSON.stringify({ openingContext: rows(chronological([...history, ...ordered]).slice(0, 12)), trustedAnchors: rows(anchors),
-                before: rows(chronological([...history, ...ordered.slice(0, offset)])
+              { role: 'user', content: JSON.stringify({ openingContext: rows(options.context?.opening ?? chronological([...history, ...ordered]).slice(0, 12)), trustedAnchors: rows(options.context?.anchors ?? anchors),
+                before: rows(options.context?.before ?? chronological([...history, ...ordered.slice(0, offset)])
                   .filter(turn => turn.endMs <= (ordered[offset]?.startMs ?? 0)).slice(-10)),
-                turnsToReview: rows(batch), after: rows(ordered.slice(end, end + 6)) }) },
+                turnsToReview: rows(batch), after: rows(options.context?.after ?? ordered.slice(end, end + 6)) }) },
             ] }),
         })
+        httpStatus = response.status
         if (!response.ok) {
+          retryable = response.status === 408 || response.status === 429 || response.status >= 500
+          const retryAfter = response.headers.get('retry-after')
+          if (retryAfter) {
+            const seconds = Number(retryAfter)
+            const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now()
+            if (Number.isFinite(delay) && delay > 0) retryAfterMs = Math.min(delay, 300_000)
+          }
           failureReason = 'AI 角色识别请求失败（HTTP ' + response.status + '），尚未完成判断'
+          if (response.status === 429 && retryAfterMs === undefined) retryAfterMs = 5000
           throw new Error('模型请求失败（HTTP ' + response.status + '）')
         }
         failure = 'response'
         failureReason = 'AI 角色识别响应无效，尚未完成判断'
         const payload: unknown = await response.json()
+        const usage = record(payload) && record(payload.usage) ? payload.usage : undefined
+        const tokenCount = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+        inputTokens = tokenCount(usage?.prompt_tokens)
+        outputTokens = tokenCount(usage?.completion_tokens)
         const choice = record(payload) && Array.isArray(payload.choices) ? payload.choices[0] : undefined
         const message = record(choice) && record(choice.message) ? choice.message : undefined
         if (!message || typeof message.content !== 'string' || record(choice) && choice.finish_reason === 'length') throw new Error('模型未返回完整角色结果')
@@ -150,7 +188,7 @@ export class SemanticRoleReviewer {
           const uncertain = item.role === 'unknown' || item.confidence < .85 || item.mixed
           decisions.set(item.turnId, { role: uncertain ? 'unknown' : item.role as InterviewRole,
             method: 'semantic_context', status: item.mixed ? 'mixed' : uncertain ? 'uncertain' : 'inferred',
-            confidence: item.confidence, reason: item.reason.trim(), model: config.model, promptVersion: SEMANTIC_ROLE_PROMPT_VERSION })
+            confidence: item.confidence, reason: item.reason.trim(), executionStatus: 'succeeded', model: config.model, promptVersion: SEMANTIC_ROLE_PROMPT_VERSION })
         }
         for (const turn of output) {
           const decision = decisions.get(turn.id)
@@ -160,6 +198,7 @@ export class SemanticRoleReviewer {
           turn.confidence = role === 'unknown' ? Math.min(.49, decision.confidence) : decision.confidence
           turn.roleReview = review
         }
+        succeeded = true
       } catch (error) {
         if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) {
           failure = 'timeout'; failureReason = 'AI 角色识别请求超时，尚未完成判断'
@@ -175,9 +214,14 @@ export class SemanticRoleReviewer {
           + ' 段）：' + (error instanceof Error ? error.message : '模型响应无效') + '；已保留原文并标记待复核。')
         for (const turn of output.filter(turn => batch.some(row => row.id === turn.id))) {
           turn.roleReview = { method: 'semantic_context', status: 'uncertain', confidence: 0,
-            failure, reason: failureReason, model: config.model, promptVersion: SEMANTIC_ROLE_PROMPT_VERSION }
+            failure, retryable, ...(retryAfterMs ? { retryAfterMs } : {}), reason: failureReason, model: config.model, promptVersion: SEMANTIC_ROLE_PROMPT_VERSION }
           turn.role = 'unknown'; turn.confidence = .35
         }
+      } finally {
+        if (auditId) await options.requestAudit!.finish(auditId, {
+          status: succeeded ? 'succeeded' : 'failed', durationMs: Math.max(0, Date.now() - requestStarted), httpStatus,
+          errorCode: succeeded ? undefined : failure, retryAfterMs, inputTokens, outputTokens,
+        })
       }
       await options.heartbeat?.()
     }

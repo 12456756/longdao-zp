@@ -25,6 +25,7 @@ before(async () => {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   assert.ok(address && typeof address !== 'string')
+  process.env.ALLOWED_ORIGINS = 'http://127.0.0.1:' + address.port
   baseUrl = `http://127.0.0.1:${address.port}`
 })
 
@@ -40,6 +41,7 @@ after(async () => {
 async function call(path: string, body?: unknown, csrf = true) {
   const headers: Record<string, string> = { cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join('; ') }
   if (body !== undefined) headers['content-type'] = 'application/json'
+  headers.origin = baseUrl
   if (csrf && cookies.has('smartrecruit_csrf')) headers['x-csrf-token'] = decodeURIComponent(cookies.get('smartrecruit_csrf')!)
   const response = await fetch(`${baseUrl}/api/v1${path}`, { method: body === undefined ? 'GET' : 'POST', headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
   for (const cookie of response.headers.getSetCookie()) {
@@ -78,12 +80,14 @@ it('saves real sessions, switches server-side identity, rejects unauthorized swi
     ['/workspaces/nonexistent/reset', 'POST'], ['/workspaces/nonexistent/archive', 'POST'],
     ['/me', 'PATCH'], ['/auth/logout', 'POST'], ['/auth/mfa/setup/start', 'POST'],
   ] as const) {
-    const response = await fetch(`${baseUrl}/api/v1${path}`, {
-      method, headers: { cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join('; '), 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'forged-change' }),
-    })
-    assert.equal(response.status, 403, `${method} ${path}`)
-    assert.equal((await response.json() as any).error.code, 'CSRF_TOKEN_INVALID')
+    for (const origin of [undefined, baseUrl]) {
+      const response = await fetch(`${baseUrl}/api/v1${path}`, {
+        method, headers: { cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join('; '), 'content-type': 'application/json', ...(origin ? { origin } : {}) },
+        body: JSON.stringify({ name: 'forged-change' }),
+      })
+      assert.equal(response.status, 403, `${method} ${path}`)
+      assert.equal((await response.json() as any).error.code, origin ? 'CSRF_TOKEN_INVALID' : 'CSRF_ORIGIN_MISMATCH')
+    }
   }
   assert.deepEqual((await call('/me')).payload.data.user, originalProfile)
 

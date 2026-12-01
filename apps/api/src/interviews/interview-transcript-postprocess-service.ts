@@ -9,7 +9,7 @@ import { QuestionSheetRepository as QuestionSheetRepositoryClass } from './quest
 import { createQuestionSheetAiResolver } from './question-sheet-runtime.js'
 import { createConfiguredTranscriptContextCorrector, type TranscriptContext, type TranscriptContextCorrectionResult } from './transcript-context-corrector.js'
 import { consolidateTranscript, rawSegmentsToEvidence, reviewRoleBoundaries, transcriptCoverageWarning, transcriptRoleReviewWarning } from './transcript-postprocessing.js'
-import { SemanticRoleReviewer } from './semantic-role-review.js'
+import { SemanticRoleReviewer, queueSemanticRoles } from './semantic-role-review.js'
 
 type PostprocessRepository = Pick<InterviewTranscriptPostprocessRepository, 'claim' | 'load' | 'updatePhase' | 'retry' | 'publish'>
 type Reidentifier = { reidentify: (sessionId: string, manifest: InterviewAudioManifestEntry[], env?: NodeJS.ProcessEnv) => Promise<OfflineReidentificationResult>; close?(): Promise<void> }
@@ -27,6 +27,7 @@ export class InterviewTranscriptPostprocessService {
     private readonly resolveAiEnv: (applicationId: string) => Promise<NodeJS.ProcessEnv>,
     private readonly roleReviewer = new SemanticRoleReviewer(),
     private readonly closeResources?: () => Promise<void>,
+    private readonly deferRoleReview = false,
   ) {}
 
   processPending(): Promise<boolean> {
@@ -65,7 +66,7 @@ export class InterviewTranscriptPostprocessService {
       // Finish audio reservations before reserving the text task (including maxConcurrent=1).
       const offline = configWarning ? { segments: [], warnings: [], routes: [] }
         : await this.reidentifier.reidentify(job.sessionId, snapshot.manifest, billingEnv)
-      await meterAiOperation(billingEnv, 'transcript_processing', 'post:' + job.sessionId + ':' + snapshot.fingerprint, {sessionId:job.sessionId,fingerprint:snapshot.fingerprint}, async () => {
+      const input = await meterAiOperation(billingEnv, 'transcript_processing', 'post:' + job.sessionId + ':' + snapshot.fingerprint, {sessionId:job.sessionId,fingerprint:snapshot.fingerprint}, async () => {
       if (!(await this.repository.updatePhase(job, 'deduplication'))) throw new Error('转写整理任务租约已失效')
       const consolidated = consolidateTranscript(offline.segments, rawSegmentsToEvidence(snapshot.segments))
       if (!(await this.repository.updatePhase(job, 'role_review'))) throw new Error('转写整理任务租约已失效')
@@ -87,7 +88,7 @@ export class InterviewTranscriptPostprocessService {
       const corrected = await this.corrector.correct({ turns: reviewedTurns, context }, env)
       warnings.push(...corrected.warnings)
       if (!(await this.repository.updatePhase(job, 'role_review'))) throw new Error('转写整理任务租约已失效')
-      const semantic = await this.roleReviewer.review(corrected.turns, env, { heartbeat: async () => {
+      const semantic = this.deferRoleReview ? { turns: queueSemanticRoles(corrected.turns), warnings: [] } : await this.roleReviewer.review(corrected.turns, env, { heartbeat: async () => {
         if (!(await this.repository.updatePhase(job, 'role_review'))) throw new Error('角色复核任务租约已失效')
       } })
       warnings.push(...semantic.warnings)
@@ -104,11 +105,13 @@ export class InterviewTranscriptPostprocessService {
         audioRoutes: [...new Set(['live-realtime', ...offline.routes])],
         roleReviewRequired: Boolean(roleWarning),
       }
+      return input
+      }, 1, 'background', { retryUncertainAnalysis: true })
+      if (!input || typeof input !== 'object' || !Array.isArray(input.turns)) throw new Error('历史转写整理任务缺少可重放结果，请管理员核对，原始录音和转写未修改。')
+      // Publication stays outside inference replay so a recovered task still publishes its version.
       const outcome = await this.repository.publish(job, snapshot.fingerprint, input)
       console.info('[interview-transcript-postprocess] finished', { sessionId: job.sessionId, outcome,
         durationMs: Date.now() - startedAt, turns: input.turns.length, evidence: input.evidence.length })
-      return true
-      }, 1, 'background')
     } catch (error) {
       console.warn('[interview-transcript-postprocess] retry', { sessionId: job.sessionId, attempts: job.attempts,
         error: error instanceof Error ? error.message : String(error) })
@@ -128,6 +131,7 @@ export function createConfiguredInterviewTranscriptPostprocessService(providedPo
     createQuestionSheetAiResolver(pool, new EnterpriseAiStoreClass(pool)),
     undefined,
     async () => { if (!providedPool) await pool.end() },
+    true,
   )
 }
 

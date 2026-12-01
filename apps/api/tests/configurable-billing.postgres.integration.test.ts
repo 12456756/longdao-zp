@@ -41,7 +41,7 @@ test('可配置计费：隔离数据库验证扣费、版本、试用、支付�
    const key=randomUUID(),input={organizationId:org,key,resource:'ai_points',units:50,expiresAt:new Date(Date.now()+86400000).toISOString(),reason:'幂等额度'};
    const first=await service.grantBillingQuota(actor,input),second=await service.grantBillingQuota(actor,input);assert.equal(first.id,second.id);
    await assert.rejects(service.grantBillingQuota(actor,{...input,units:51}),{code:'BILLING_KEY_CONFLICT'});
-   assert.equal((await service.enterpriseBilling(member,org)).resources[0]!.available,'50');assert.equal(await balance(other),0);
+   assert.equal(((await service.enterpriseBilling(member,org)).resources as Record<string, unknown>[])[0]!.available,'50');assert.equal(await balance(other),0);
   });
   await t.test('后台题目、右侧交互、音频和实时通道独立，未知结果不重复派发',async()=>{
    const saved=structuredClone(config),billingEnv=bindBillingEnv({},pool,org),session=randomUUID();
@@ -154,7 +154,7 @@ test('可配置计费：隔离数据库验证扣费、版本、试用、支付�
    config.trial.durationDays=21;config.trial.seatLimit=13;config.trial.jobLimit=88;await publish();const id=randomUUID();try{const created=(await pool.query("INSERT INTO organizations(id,name,kind,service_status) VALUES($1,'动态试用测试','test','trial') RETURNING trial_ends_at,plan_version_id",[id])).rows[0];assert(Math.abs(+created.trial_ends_at-Date.now()-21*86400000)<10000);const plan=(await pool.query('SELECT seat_limit,job_limit FROM subscription_plan_versions WHERE id=$1',[created.plan_version_id])).rows[0];assert.deepEqual(plan,{seat_limit:13,job_limit:88});config.trial.seatLimit=19;await publish();assert.equal((await pool.query('SELECT plan_version_id FROM organizations WHERE id=$1',[id])).rows[0].plan_version_id,created.plan_version_id)}finally{await pool.query('DELETE FROM organizations WHERE id=$1',[id])}
   });
   await t.test('试用资源仅首次发放，零额度也锁定发放记录',async()=>{
-   const usage=await service.enterpriseBilling(member,trial);assert.equal(usage.resources.find((r:any)=>r.resource==='ai_points')!.available,'40');assert.equal(await balance(trial,'interview_seconds'),80);
+   const usage=await service.enterpriseBilling(member,trial);assert.equal((usage.resources as Record<string, unknown>[]).find(r=>r.resource==='ai_points')!.available,'40');assert.equal(await balance(trial,'interview_seconds'),80);
    config.trial.aiPoints=70;config.trial.ocrPages=30;await publish();await service.enterpriseBilling(member,trial);assert.equal(await balance(trial),40);assert.equal(await balance(trial,'ocr_pages'),0);
    assert.equal((await pool.query('SELECT count(*)::int n FROM billing_trial_grants WHERE organization_id=$1',[trial])).rows[0].n,3);
   });
