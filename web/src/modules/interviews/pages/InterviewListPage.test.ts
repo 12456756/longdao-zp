@@ -7,6 +7,10 @@ import type { InterviewView } from '../api'
 import { completeInterview, concludeInterview, createInterview, deleteInterview, loadInterviewScheduleData, loadInterviews, lockFeedback, submitFeedback, updateInterviewSchedule } from '../api'
 import { createApplication } from '../../candidates/api'
 
+vi.mock('../components/InterviewSummaryRecovery.vue', () => ({
+  default: { template: '<button>历史评分补跑</button>' },
+}))
+
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>()
   return {
@@ -91,6 +95,14 @@ afterEach(() => {
 })
 
 describe('InterviewListPage', () => {
+  it('does not expose bulk historical scoring recovery in the interview center', async () => {
+    mockedLoadInterviews.mockResolvedValue([])
+    await mountPage()
+    expect(root!.textContent).not.toContain('历史评分补跑')
+    expect(root!.querySelector('.interview-toolbar')?.textContent).not.toContain('面试中心')
+    expect(root!.querySelector('.page-header h2')).toBeNull()
+    expect(button('安排面试')).toBeTruthy()
+  })
   it('restores every selected interviewer and saves distinct scorer assignments with one lead', async () => {
     const a = '77777777-7777-4777-8777-777777777777', b = '88888888-8888-4888-8888-888888888888'
     mockedLoadInterviews.mockResolvedValue([finalInterview({interviewerIds:[a,b],participants:[
@@ -284,7 +296,7 @@ describe('InterviewListPage', () => {
     app.mount(root)
     await flush()
 
-    expect(root.querySelector('.page-header h2')?.textContent).toBe('面试中心')
+    expect(root.querySelector('.page-header h2')).toBeNull()
     expect(root.querySelector('.page-header p')).toBeNull()
     const arrangeButton = [...root.querySelectorAll('button')].find((button) => button.textContent === '安排面试')
     expect(arrangeButton).toBeTruthy()

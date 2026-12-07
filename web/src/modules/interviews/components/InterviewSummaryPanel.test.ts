@@ -19,6 +19,15 @@ async function mount(updated = vi.fn()) {
 }
 afterEach(() => { app?.unmount(); app = undefined; root?.remove(); vi.useRealTimers(); vi.resetAllMocks(); document.body.style.overflow = '' })
 describe('inline interview summary', () => {
+  it('keeps single-interview rescoring available from the summary', async () => {
+    load.mockResolvedValue(ready())
+    request.mockResolvedValue({ ...ready(), status: 'pending', phase: 'queued' })
+    await mount()
+    const regenerate = [...root.querySelectorAll('button')].find(button => button.textContent?.trim() === '重新评分')!
+    expect(regenerate.disabled).toBe(false)
+    regenerate.click(); await flush()
+    expect(request).toHaveBeenCalledWith('i')
+  })
   it('loads by default without a modal, duplicated details, a scroll lock or automatic generation', async () => {
     document.body.style.overflow = 'auto'; load.mockResolvedValue(ready()); await mount()
     expect(load).toHaveBeenCalledWith('i'); expect(request).not.toHaveBeenCalled()
