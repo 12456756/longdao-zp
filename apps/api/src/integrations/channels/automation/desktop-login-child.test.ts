@@ -60,7 +60,7 @@ test('publication requires an explicit desktop capability and consumes any earli
   }
 })
 
-test('desktop bridge preserves safe operation codes and reports a not-ready screenshot for service retry', async () => {
+test('desktop bridge preserves safe operation codes without retrying mutations or frame reads', async () => {
   const driverScript = `
 const readline = require('node:readline'); let views = 0;
 readline.createInterface({input:process.stdin}).on('line',line=>{
