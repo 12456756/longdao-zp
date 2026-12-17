@@ -37,7 +37,7 @@ COPY scripts/stage-release-migrations.mjs ./scripts/stage-release-migrations.mjs
 RUN node scripts/stage-release-migrations.mjs db/migrations
 COPY scripts/migrate-postgres.mjs ./scripts/migrate-postgres.mjs
 COPY scripts/runtime-config.mjs scripts/container-backend.mjs ./scripts/
-COPY scripts/check-channel-runtime.mjs ./scripts/
+COPY scripts/check-channel-runtime.mjs scripts/import-channel-login-config.mjs ./scripts/
 COPY scripts/lib/channel-runtime-check.mjs ./scripts/lib/channel-runtime-check.mjs
 ENV NODE_ENV=production SMARTRECRUIT_MANAGED_ENV=1
 USER node
